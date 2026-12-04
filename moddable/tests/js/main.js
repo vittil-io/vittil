@@ -7,10 +7,10 @@
  * thrown, but no variables: XS reports it at its next garbage collection,
  * while the loop runs on, and by then its frames are gone.
  *
- *   mcconfig -m -i -p esp32/esp32s3 ssid=... password=... [vittilServer=... vittilKey=...]
+ *   mcconfig -m -i -p esp32/esp32s3 ssid=... password=...
  *
- * vittilServer and vittilKey point the reports at another service (a local
- * one); unset, they go to app.vittil.io with a made-up key (401).
+ * config.vittil in manifest.json holds the key and the server: as shipped,
+ * app.vittil.io with a made-up key (401).
  */
 
 import Timer from "timer";

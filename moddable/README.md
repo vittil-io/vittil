@@ -12,14 +12,24 @@ Include the module's manifest in the app's manifest. The `send` below uses
 Moddable's fetch, so include that too:
 
     "include": [
-        "<where you cloned it>/vittil/moddable/manifest.json",
+        "<where you cloned it>/vittil/moddable",
         "$(MODDABLE)/modules/web/fetch"
     ]
 
-Then start it once the network is up, with your project key from
-[app.vittil.io](https://app.vittil.io):
+Put your project key from [app.vittil.io](https://app.vittil.io) and the
+app's version in the same manifest:
+
+    "config": {
+        "vittil": {
+            "key": "ecr_your_project_key",
+            "version": "1.2.0"
+        }
+    }
+
+Then start it once the network is up:
 
     import Vittil from "vittil";
+    import config from "mc/config";
     import { fetch } from "fetch";
 
     async function send(url, headers, body) {
@@ -27,7 +37,11 @@ Then start it once the network is up, with your project key from
         return response.status;
     }
 
-    Vittil.start({ key: "ecr_your_project_key", version: "1.2.0", send });
+    await Vittil.start({ ...config.vittil, send });
+
+Await the start before the app's own work, so a waiting report is sent
+first. A top-level await needs `"defines": { "main": { "async": 1 } }` in the
+manifest.
 
 From start on, every line the app prints with trace() still prints and is
 also kept as the report's log tail (the last 1 KB). Nothing else changes in
@@ -62,14 +76,14 @@ Both are sent on the next start as a POST to /api/crashes. A 2xx, or any
 ## Files
 
     vittil.js       the module
-    modVittil.c     three calls into the ESP-IDF component, and frames(),
+    vittil.c        three calls into the ESP-IDF component, and frames(),
                     the frame walk (uses XS's internal xsAll.h)
     manifest.json   storage, the abort hook, the component, and the
                     root certificates app.vittil.io chains to (ca22, ca233,
                     ca236) so the app's fetch can reach it
     tests/js        an exception, a rejection and memory full from a small
-                    sensor loop, sent over fetch and TLS; vittilServer= and
-                    vittilKey= on the mcconfig line send them elsewhere
+                    sensor loop, sent over fetch and TLS; config.vittil in
+                    its manifest holds the key and the server
     tests/native    a C crash, sent the same way
 
 ## Limits
