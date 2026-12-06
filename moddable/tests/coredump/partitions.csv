@@ -1,0 +1,7 @@
+# Moddable's default table for 4 MB of flash, with the last 64 KB of the app
+# partition given to a coredump.
+# Name,   Type, SubType,  Offset,  Size, Flags
+nvs,      data, nvs,      0x9000,  0x006000,
+phy_init, data, phy,      0xf000,  0x001000,
+factory,  app,  factory,  0x10000, 0x3E0000,
+coredump, data, coredump, ,        0x010000,

@@ -75,6 +75,10 @@ typedef struct {
  * Returns true when one is waiting. */
 bool vittil_summary_boot(void);
 
+/* The firmware version a summary is stamped with: the app descriptor's
+ * until this is called (vittil_set_version). Copied. */
+void vittil_summary_set_fw(const char *fw);
+
 /* The waiting summary's info line, once it is known to be sent (no dump
  * staged beside it). */
 void vittil_summary_log(void);

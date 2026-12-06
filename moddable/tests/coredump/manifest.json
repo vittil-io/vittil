@@ -1,0 +1,34 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/web/fetch",
+		"$(MODDABLE)/modules/web/console",
+		"../.."
+	],
+	"modules": {
+		"*": [
+			"./main",
+			"../native/crash"
+		]
+	},
+	"defines": {
+		"main": {
+			"async": 1
+		}
+	},
+	"build": {
+		"PARTITIONS_FILE": "./partitions.csv"
+	},
+	"esp32Config": {
+		"CONFIG_VITTIL_PROJECT_KEY": "\"ecr_your_project_key\"",
+		"CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH": "y",
+		"CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF": "y"
+	},
+	"config": {
+		"vittil": {
+			"server": "https://app.vittil.io",
+			"version": "1.0.0"
+		}
+	}
+}

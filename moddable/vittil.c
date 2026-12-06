@@ -1,9 +1,10 @@
 /*
  * The module's native part: the device id and the uptime as the C SDK reads
- * them, three thin calls into the Vittil ESP-IDF component (read and clear
- * the crash summary a native crash left, add a log line to the ring that
- * summary carries), and frames(), which reads the JavaScript frames still on
- * the XS stack while the abort hook runs.
+ * them, the calls into the Vittil ESP-IDF component (start it with the
+ * app's send as its transport, hand it the JavaScript record, add a log
+ * line to the ring a native crash's report carries), and frames(), which
+ * reads the JavaScript frames still on the XS stack while the abort hook
+ * runs.
  */
 
 #include "xsAll.h"
@@ -13,7 +14,10 @@
 
 #include "esp_mac.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "vittil.h"
+#include "vittil_js.h"
 
 /* deviceId() -> the factory base MAC as 12 lowercase hex, the id the C SDK sends; undefined when it cannot be read */
 void xs_vittil_device_id(xsMachine *the)
@@ -32,27 +36,256 @@ void xs_vittil_uptime(xsMachine *the)
 	xsmcSetNumber(xsResult, (xsNumberValue)(esp_timer_get_time() / 1000));
 }
 
-/* summary() -> { bytes: ArrayBuffer, build: string, uptime: ms, crc: number } or undefined */
-void xs_vittil_summary(xsMachine *the)
+/*
+ * The send path. The component's task sends every request (the boot's
+ * report, the JavaScript record, the ping) through begin, write and end
+ * below. They hand the request to the XS task, where vittil.js calls the
+ * app's send, and wait there for answer(). One request at a time: the
+ * component calls them from its one task only.
+ *
+ * A body goes one of two ways. Whole: collected here, then handed over as
+ * one string. Streamed, for a body over VT_WHOLE_MAX (a coredump) when the
+ * app gave a sendStream: handed over at begin with only its length, and
+ * read() then takes each piece straight from write, which waits for it.
+ */
+#define VT_WHOLE_MAX 16384
+
+static struct {
+	xsMachine *the;
+	xsSlot onRequest;			/* vittil.js: (url, auth, body or its length), then answer(status) */
+	xsSlot onDone;				/* vittil.js: (status), the JavaScript record's round ended */
+	SemaphoreHandle_t wake;		/* to the component's task: a piece was read, or the answer came */
+	SemaphoreHandle_t ready;	/* to the XS task: a piece waits, or the body was cut */
+	char *url, *auth, *body;	/* the request in flight: one block, freed by end */
+	size_t length, at;			/* the body's size, and how much of it is written (whole) or read (streamed) */
+	bool streams;				/* the app gave a sendStream */
+	bool stream;				/* this request is streamed */
+	bool live;					/* handed to the XS task and not answered yet */
+	bool cut;					/* a streamed body that ends short of its length */
+	const char *piece;			/* streamed: what write is waiting to have read */
+	size_t left;
+	int status;
+	char *record;				/* the JavaScript record the component holds, until its done */
+} vt;
+
+/* to the XS task; its queue is short in a debug build, so a full one is tried again */
+static void vt_post(modMessageDeliver callback, int value)
 {
-	vittil_crash_summary_t summary;
-	if (!vittil_crash_summary(&summary))
-		return;
-	xsmcVars(1);
-	xsmcSetNewObject(xsResult);
-	xsmcSetArrayBuffer(xsVar(0), (void *)summary.bytes, (xsIntegerValue)summary.size);
-	xsmcSet(xsResult, xsID_bytes, xsVar(0));
-	xsmcSetString(xsVar(0), summary.build_id);
-	xsmcSet(xsResult, xsID_build, xsVar(0));
-	xsmcSetNumber(xsVar(0), (xsNumberValue)(summary.uptime_us / 1000));
-	xsmcSet(xsResult, xsID_uptime, xsVar(0));
-	xsmcSetNumber(xsVar(0), (xsNumberValue)summary.crc);
-	xsmcSet(xsResult, xsID_crc, xsVar(0));
+	while (0 != modMessagePostToMachine(vt.the, (uint8_t *)&value, sizeof(value), callback, C_NULL))
+		vTaskDelay(1);
 }
 
-void xs_vittil_summary_clear(xsMachine *the)
+static void vt_answer(int status)
 {
-	vittil_crash_summary_clear();
+	vt.status = status;
+	vt.live = false;
+	xSemaphoreGive(vt.wake);
+}
+
+/* on the XS task: the request to vittil.js, which answers when the app's send has */
+static void vt_request(void *the, void *refcon, uint8_t *message, uint16_t messageLength)
+{
+	xsBeginHost(the);
+	xsTry {
+		xsmcVars(3);
+		xsmcSetString(xsVar(0), vt.url);
+		if (vt.auth)
+			xsmcSetString(xsVar(1), vt.auth);
+		if (vt.stream)
+			xsmcSetInteger(xsVar(2), (xsIntegerValue)vt.length);
+		else
+			xsmcSetString(xsVar(2), vt.body);
+		xsCallFunction3(xsAccess(vt.onRequest), xsGlobal, xsVar(0), xsVar(1), xsVar(2));
+	}
+	xsCatch {
+		vt_answer(-1);		/* never reached the app: no answer */
+	}
+	xsEndHost(the);
+}
+
+static void vt_hand(void)
+{
+	vt.status = -1;
+	vt.live = true;
+	vt_post(vt_request, 0);
+}
+
+static esp_err_t vt_begin(const char *url, const char *auth, size_t len, void **handle)
+{
+	size_t u = c_strlen(url) + 1, a = auth ? c_strlen(auth) + 1 : 0;
+	bool stream = vt.streams && (len > VT_WHOLE_MAX);
+	char *block = c_malloc(u + a + (stream ? 0 : len + 1));
+	if (!block)
+		return ESP_ERR_NO_MEM;
+	vt.url = block;
+	vt.auth = auth ? block + u : C_NULL;
+	vt.body = block + u + a;
+	vt.length = len;
+	vt.at = 0;
+	vt.stream = stream;
+	vt.cut = false;
+	vt.left = 0;
+	c_memcpy(vt.url, url, u);
+	if (auth)
+		c_memcpy(vt.auth, auth, a);
+	*handle = block;
+	if (stream)
+		vt_hand();
+	return ESP_OK;
+}
+
+static esp_err_t vt_write(void *handle, const void *data, size_t len)
+{
+	if (len > vt.length - vt.at)
+		return ESP_FAIL;
+	if (!vt.stream) {
+		c_memcpy(vt.body + vt.at, data, len);
+		vt.at += len;
+		return ESP_OK;
+	}
+	vt.piece = data;
+	vt.left = len;
+	xSemaphoreGive(vt.ready);
+	while (vt.live && vt.left)
+		xSemaphoreTake(vt.wake, portMAX_DELAY);
+	return vt.left ? ESP_FAIL : ESP_OK;		/* answered before it read the piece: nothing more to send */
+}
+
+static int vt_end(void *handle, bool whole)
+{
+	if (vt.stream) {
+		if (!whole) {
+			vt.cut = true;		/* a read that waits, or comes later, throws: the app's send ends */
+			xSemaphoreGive(vt.ready);
+		}
+	}
+	else if (whole) {
+		vt.body[vt.length] = 0;
+		vt_hand();
+	}
+	while (vt.live)
+		xSemaphoreTake(vt.wake, portMAX_DELAY);
+	c_free(handle);
+	return whole ? vt.status : -1;
+}
+
+/* answer(status): the app's send has answered the request in flight; -1 for no answer */
+void xs_vittil_answer(xsMachine *the)
+{
+	vt_answer(xsmcToInteger(xsArg(0)));
+}
+
+/*
+ * read(count): the next count bytes of the streamed body as an ArrayBuffer,
+ * fewer at the body's end and undefined after it. Waits for the component's
+ * task, which has each piece in memory or one flash read away. Throws when
+ * the body was cut short.
+ */
+void xs_vittil_read(xsMachine *the)
+{
+	xsIntegerValue wanted = xsmcToInteger(xsArg(0));
+	size_t count = (wanted > 0) ? (size_t)wanted : 0, done = 0;
+	uint8_t *out;
+	if (count > vt.length - vt.at)
+		count = vt.length - vt.at;
+	if (!count)
+		return;
+	xsmcSetArrayBuffer(xsResult, C_NULL, count);
+	out = xsmcToArrayBuffer(xsResult);		/* nothing below allocates in the machine: it stays put */
+	while (done < count) {
+		size_t n;
+		while (!vt.left && !vt.cut)
+			xSemaphoreTake(vt.ready, portMAX_DELAY);
+		if (!vt.left)
+			xsUnknownError("Vittil: the body was cut short");
+		n = (count - done < vt.left) ? count - done : vt.left;
+		c_memcpy(out + done, vt.piece, n);
+		done += n;
+		vt.piece += n;
+		vt.left -= n;
+		if (!vt.left)
+			xSemaphoreGive(vt.wake);
+	}
+	vt.at += count;
+}
+
+/* on the XS task: the round has ended */
+static void vt_done(void *the, void *refcon, uint8_t *message, uint16_t messageLength)
+{
+	int status;
+	c_memcpy(&status, message, sizeof(status));
+	c_free(vt.record);
+	vt.record = C_NULL;
+	xsBeginHost(the);
+	xsCallFunction1(xsAccess(vt.onDone), xsGlobal, xsInteger(status));
+	xsEndHost(the);
+}
+
+/* on the component's task */
+static void vt_round_done(int status, void *arg)
+{
+	vt_post(vt_done, status);
+}
+
+/*
+ * start(key, version, streams, onRequest, onDone): the component's start,
+ * with the functions above as its transport. key may be undefined: the
+ * build's CONFIG_VITTIL_PROJECT_KEY is then the key. streams: the app gave
+ * a sendStream. Returns the component's error, 0 when it started; it logs
+ * why when it did not.
+ */
+void xs_vittil_start(xsMachine *the)
+{
+	static const vittil_transport_t transport = { vt_begin, vt_write, vt_end };
+	vt.wake = xSemaphoreCreateBinary();
+	vt.ready = xSemaphoreCreateBinary();
+	if (!vt.wake || !vt.ready) {
+		xsmcSetInteger(xsResult, ESP_ERR_NO_MEM);
+		return;
+	}
+	vt.the = the;
+	vt.streams = xsmcTest(xsArg(2));
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+	if (!vt.streams)
+		printf("vittil: no sendStream given to start(): a coredump is sent only when its whole body fits in memory\n");
+#endif
+	vt.onRequest = xsArg(3);
+	vt.onDone = xsArg(4);
+	xsRemember(vt.onRequest);
+	xsRemember(vt.onDone);
+	if (xsmcTest(xsArg(0)))
+		vittil_set_key(xsmcToString(xsArg(0)));
+	vittil_set_version(xsmcToString(xsArg(1)));
+	vittil_set_transport(&transport);
+	xsmcSetInteger(xsResult, vittil_start());
+}
+
+/*
+ * send(body): the JavaScript record's body to the component's task, which
+ * sends it after the boot's own report and then calls onDone. With no body
+ * nothing is sent and onDone only says the round has ended. Returns the
+ * component's error, 0 when taken.
+ */
+void xs_vittil_send(xsMachine *the)
+{
+	char *record = C_NULL;
+	esp_err_t err;
+	if (xsmcTest(xsArg(0))) {
+		const char *body = xsmcToString(xsArg(0));
+		size_t size = c_strlen(body) + 1;
+		record = c_malloc(size);	/* the component reads it from its own task until done */
+		if (!record) {
+			xsmcSetInteger(xsResult, ESP_ERR_NO_MEM);
+			return;
+		}
+		c_memcpy(record, body, size);
+	}
+	err = vittil_js_send(record, vt_round_done, C_NULL);
+	if (ESP_OK == err)
+		vt.record = record;
+	else
+		c_free(record);
+	xsmcSetInteger(xsResult, err);
 }
 
 /* logLine(string): one line into the component's log ring */

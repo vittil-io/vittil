@@ -6,6 +6,7 @@
  * buffers from the heap for its duration), then pings on the interval.
  */
 #include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "sdkconfig.h"
@@ -17,6 +18,7 @@
 
 #include "vittil.h"
 #include "vittil_priv.h"
+#include "vittil_summary.h"
 
 static const char *TAG = "vittil";
 
@@ -58,29 +60,55 @@ esp_err_t vittil_set_transport(const vittil_transport_t *t)
 static void vittil_task(void *arg)
 {
     (void)arg;
+#if CONFIG_VITTIL_PING
     /* seconds to ticks directly: pdMS_TO_TICKS overflows past 42,949 s */
     const TickType_t interval = (TickType_t)CONFIG_VITTIL_PING_INTERVAL_S * configTICK_RATE_HZ;
+#else
+    const TickType_t interval = portMAX_DELAY; /* no ping: after the boot's report the task only waits */
+#endif
     /* the boot's one report (the staged dump, or the no-dump event, or
      * nothing) before the first ping */
     vittil_record_clock_note(); /* the wall clock beside the timer, for the record's epoch */
     vittil_upload_round();
+#if CONFIG_VITTIL_JS_CRASH
+    vittil_js_round(); /* a JavaScript record handed over by now, after the boot's own report */
+#endif
     ESP_LOGD(TAG, "task stack high-water %u bytes free of %u after the upload round",
              (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)sizeof(vittil_sdk.stack));
     for (;;) {
+#if CONFIG_VITTIL_PING
         vittil_record_clock_note(); /* again each round: SNTP may have set the clock since */
         vittil_ping_round();
         ESP_LOGD(TAG, "task stack high-water %u bytes free of %u", (unsigned)uxTaskGetStackHighWaterMark(NULL),
                  (unsigned)sizeof(vittil_sdk.stack));
+#endif
+#if CONFIG_VITTIL_JS_CRASH
+        vittil_js_wait(interval); /* the same wait, sending a JavaScript record handed over during it */
+#else
         vTaskDelay(interval);
+#endif
     }
 }
 
-/* The project key from CONFIG_VITTIL_PROJECT_KEY: "ecr_" and 43 characters
- * of [A-Za-z0-9_-], as the Vittil app shows it. Anything else is not set,
- * with one warning naming the length, so the start line says "no key"; the
- * key itself is never logged. A key already set (vittil_transport_set_key,
- * before vittil_start) is kept. */
 #define VITTIL_KEY_LEN 47
+/* A Vittil project key: "ecr_" and 43 characters of [A-Za-z0-9_-]. One
+ * warning naming the length when it is not; the key itself is never logged. */
+static bool key_ok(const char *k, size_t n, const char *from)
+{
+    bool ok = n == VITTIL_KEY_LEN && strncmp(k, "ecr_", 4) == 0;
+    for (size_t i = 4; ok && i < n; i++) {
+        char c = k[i];
+        ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    }
+    if (!ok) {
+        ESP_LOGW(TAG, "%s is not a Vittil project key (\"ecr_\" and 43 characters; %u given)", from, (unsigned)n);
+    }
+    return ok;
+}
+
+/* The project key from CONFIG_VITTIL_PROJECT_KEY, as the Vittil app shows
+ * it. Anything else is not set, so the start line says "no key". A key
+ * already set (vittil_set_key, before vittil_start) is kept. */
 static void project_key(void)
 {
     /* a string literal: its length is its size, known at compile time */
@@ -89,18 +117,39 @@ static void project_key(void)
     if (vittil_transport_has_key() || n == 0) {
         return;
     }
-    bool ok = n == VITTIL_KEY_LEN && strncmp(k, "ecr_", 4) == 0;
-    for (size_t i = 4; ok && i < n; i++) {
-        char c = k[i];
-        ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-    }
-    if (!ok) {
-        ESP_LOGW(TAG, "CONFIG_VITTIL_PROJECT_KEY is not a Vittil project key (\"ecr_\" and 43 characters; %u given)",
-                 (unsigned)n);
+    if (!key_ok(k, n, "CONFIG_VITTIL_PROJECT_KEY")) {
         return;
     }
     vittil_transport_set_key(k);
     ESP_LOGD(TAG, "project key from CONFIG_VITTIL_PROJECT_KEY");
+}
+
+esp_err_t vittil_set_key(const char *key)
+{
+    if (vittil_sdk.started) {
+        ESP_LOGE(TAG, "vittil_set_key after vittil_start, not set");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!key || !key_ok(key, strlen(key), "vittil_set_key's key")) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    vittil_transport_set_key(key);
+    return ESP_OK;
+}
+
+esp_err_t vittil_set_version(const char *version)
+{
+    if (vittil_sdk.started) {
+        ESP_LOGE(TAG, "vittil_set_version after vittil_start, not set");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!version || !version[0]) {
+        ESP_LOGE(TAG, "vittil_set_version: no version, not set");
+        return ESP_ERR_INVALID_ARG;
+    }
+    vittil_identity_set_version(version);
+    vittil_summary_set_fw(vittil_fw_version());
+    return ESP_OK;
 }
 
 /* The start line: who the device is, where it sends, and what a crash will
@@ -132,15 +181,19 @@ static void start_line(void)
 #else
     const char *via = "";
 #endif
+    char ping[32] = "no ping";
+#if CONFIG_VITTIL_PING
+    snprintf(ping, sizeof(ping), "ping every %d s", CONFIG_VITTIL_PING_INTERVAL_S);
+#endif
     if (p) {
         ESP_LOGI(TAG, "start: device %s, fw %s, build %s; server %s%s, %s; a crash sends its coredump "
-                 "(partition %u bytes%s); ping every %d s",
+                 "(partition %u bytes%s); %s",
                  vittil_device_id(), vittil_fw_version(), vittil_build_id(), CONFIG_VITTIL_SERVER_URL, via, key,
-                 (unsigned)p->size, fit, CONFIG_VITTIL_PING_INTERVAL_S);
+                 (unsigned)p->size, fit, ping);
     } else {
-        ESP_LOGI(TAG, "start: device %s, fw %s, build %s; server %s%s, %s; a crash sends %s (%s); ping every %d s",
+        ESP_LOGI(TAG, "start: device %s, fw %s, build %s; server %s%s, %s; a crash sends %s (%s); %s",
                  vittil_device_id(), vittil_fw_version(), vittil_build_id(), CONFIG_VITTIL_SERVER_URL, via, key,
-                 instead, why, CONFIG_VITTIL_PING_INTERVAL_S);
+                 instead, why, ping);
     }
     if (!vittil_transport_has_key()) {
         ESP_LOGW(TAG, "no project key: the server will refuse every send");

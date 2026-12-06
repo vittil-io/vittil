@@ -17,16 +17,23 @@ Moddable's fetch, so include that too:
     ]
 
 Put your project key from [app.vittil.io](https://app.vittil.io) and the
-app's version in the same manifest:
+app's version in the same manifest. The key is an ESP-IDF setting, so its
+value carries its own quotes:
 
+    "esp32Config": {
+        "CONFIG_VITTIL_PROJECT_KEY": "\"ecr_your_project_key\""
+    },
     "config": {
         "vittil": {
-            "key": "ecr_your_project_key",
             "version": "1.2.0"
         }
     }
 
-Then start it once the network is up:
+With the key there, every build also uploads its ELF to Vittil, which is
+what decodes a native crash. A `key` given to `start()` still works for the
+reports; the build then uploads no ELF.
+
+Then start it:
 
     import Vittil from "vittil";
     import config from "mc/config";
@@ -39,22 +46,74 @@ Then start it once the network is up:
 
     await Vittil.start({ ...config.vittil, send });
 
-Await the start before the app's own work, so a waiting report is sent
-first. A top-level await needs `"defines": { "main": { "async": 1 } }` in the
-manifest.
+Awaiting the start sends a waiting report before the app's own work. With
+nothing waiting it returns at once. With a report waiting and no network or
+no answer, Vittil waits for the network and retries for about 15 minutes, so
+an app that must not wait calls `start()` without the await. A top-level
+await needs `"defines": { "main": { "async": 1 } }` in the manifest.
 
 From start on, every line the app prints with trace() still prints and is
 also kept as the report's log tail (the last 1 KB). Nothing else changes in
 the app.
 
 `send(url, headers, body)` is the app's own HTTP POST, sync or async. It
-returns the HTTP status or the response. The module links no HTTP or TLS of
-its own.
+returns the HTTP status or the response. Every request goes through it: the
+crash reports and the ping. Neither the module nor the Vittil component
+links HTTP or TLS of its own.
 
-    start({ key, version, send, build?, server? })
-      sends whatever the last boot left, returns a Promise of the last status
+    start({ version, send, sendStream?, key?, build?, server? })
+      sends whatever the last boot left, returns a Promise of the last
+      crash report's status (undefined when nothing waited or no answer came)
     flush()
-      sends again, for when the network was not up at start
+      sends a JavaScript record that is still waiting, now
+
+## Ping
+
+The device says who it is at start and every 30 minutes after, through the
+same `send`, and the dashboard shows it Live or Offline. To turn it off, add
+one line to the app's manifest:
+
+    "esp32Config": {
+        "CONFIG_VITTIL_PING": "n"
+    }
+
+`CONFIG_VITTIL_PING_INTERVAL_S` sets the interval in seconds (1800).
+
+## Coredump
+
+By default a native crash arrives as a crash summary and the partition table
+stays as it is. An app that wants the full coredump (every task's stack, the
+variables) brings three things:
+
+    a partition table with a coredump partition
+      "build": { "PARTITIONS_FILE": "./partitions.csv" }
+    coredump to flash, in esp32Config
+      "CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH": "y",
+      "CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF": "y"
+    a second function for start(), sendStream
+
+A 64 KB dump is a body of about 87 KB, more than most devices can hold in
+one piece. `sendStream(url, headers, read)` is `send` for such a body: in place
+of the body it gets `read`, and `headers` has the body's Content-Length.
+
+    read(count)
+      the next count bytes of the body as an ArrayBuffer, fewer at the
+      body's end, undefined after it. Throws when the body was cut short.
+
+That is the shape of the HTTP client's onWritable:
+
+    onWritable(count) {
+        while (count)
+            count = this.write(read(count));
+    }
+
+tests/coredump has a whole `sendStream` on Moddable's HTTP client (it also
+closes the connection when `read` throws), with the partition table and the
+manifest. `sendStream` returns what `send` returns.
+
+Bodies up to 16 KB (the crash summary, the JavaScript record, the ping)
+still go through `send`. Without `sendStream` a dump is sent through `send`
+only when its whole body fits in memory; otherwise it stays in flash.
 
 ## What it catches
 
@@ -69,22 +128,33 @@ its own.
       a panic in C. Caught by the Vittil ESP-IDF component (pulled in by the
       manifest from the ESP Registry), kept in RTC memory, no core dump
       partition needed. The server decodes it against the build's ELF.
+      With a coredump partition, the full coredump in its place (Coredump,
+      above).
 
-Both are sent on the next start as a POST to /api/crashes. A 2xx, or any
-4xx but 429, clears the report; anything else keeps it for the next try.
+Both are sent after the next start as a POST to /api/crashes, by the Vittil
+component's task: the native crash first, then the JavaScript record, each
+with the component's wait for the network and its retries. A 2xx, or any
+4xx but 429, clears the JavaScript record; anything else keeps it for the
+next flush or start. A native crash that was not delivered is kept for the
+next boot.
 
 ## Files
 
     vittil.js       the module
-    vittil.c        three calls into the ESP-IDF component, and frames(),
-                    the frame walk (uses XS's internal xsAll.h)
-    manifest.json   storage, the abort hook, the component, and the
-                    root certificates app.vittil.io chains to (ca22, ca233,
-                    ca236) so the app's fetch can reach it
+    vittil.c        the calls into the ESP-IDF component (its start, with
+                    the app's send as its transport, whole or streamed,
+                    and the JavaScript record), and frames(), the frame
+                    walk (uses XS's internal xsAll.h)
+    manifest.json   storage, the abort hook, the component and its two
+                    settings (the app's transport, the JavaScript record),
+                    and the root certificates app.vittil.io chains to
+                    (ca22, ca233, ca236) so the app's fetch can reach it
     tests/js        an exception, a rejection and memory full from a small
                     sensor loop, sent over fetch and TLS; config.vittil in
                     its manifest holds the key and the server
-    tests/native    a C crash, sent the same way
+    tests/native    a C crash, sent the same way; its key is in esp32Config
+    tests/coredump  the same C crash with a coredump partition, the dump
+                    sent through sendStream
 
 ## Limits
 

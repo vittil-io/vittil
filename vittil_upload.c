@@ -143,6 +143,21 @@ static bool body_ok(const body_t *j, const char *what)
     return true;
 }
 
+/* ,"name":<a 64-bit count in decimal>. Not printf's %llu: newlib's nano
+ * printf (CONFIG_NEWLIB_NANO_FORMAT, which some applications build with)
+ * prints no 64-bit value, and the body would not be JSON. */
+static void add_u64(body_t *j, const char *name, uint64_t v)
+{
+    char digits[21];
+    char *p = digits + sizeof(digits) - 1;
+    *p = 0;
+    do {
+        *--p = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    add(j, ",\"%s\":%s", name, p);
+}
+
 /* The facts every body opens with. */
 static void add_facts(body_t *j, const char *id, const char *fw, const char *build, const char *reset)
 {
@@ -157,7 +172,7 @@ static void add_crash(body_t *j)
 {
     int64_t at = crash_epoch();
     if (at) {
-        add(j, ",\"at\":%lld", (long long)at);
+        add_u64(j, "at", (uint64_t)at); /* after 2020, so positive */
     }
     if (!vittil_upload.nodump) {
         return;
@@ -461,7 +476,7 @@ static esp_err_t summary_once(int *status)
     /* the crashed boot's uptime, the summary's own, so an older summary has it too */
     uint64_t up_us = ((uint64_t)sum->uptime_us[1] << 32) | sum->uptime_us[0];
     if (up_us) {
-        add(&j, ",\"uptime_ms\":%llu", (unsigned long long)(up_us / 1000));
+        add_u64(&j, "uptime_ms", up_us / 1000);
     }
     if (this_boot) {
         add_crash(&j);

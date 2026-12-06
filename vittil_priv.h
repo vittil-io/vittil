@@ -83,6 +83,9 @@ bool vittil_transport_app_set(void);
  * descriptor. esp_read_mac's error is logged and returned; no id is invented
  * and the three readers below answer "" until it succeeds. */
 esp_err_t vittil_identity_init(void);
+/* The firmware version in place of the app descriptor's (vittil_set_version,
+ * before vittil_identity_init): JSON-safe, cut at 31 bytes. */
+void vittil_identity_set_version(const char *version);
 const char *vittil_device_id(void);
 /* A string for a JSON body: at most n-1 bytes of src (and of its src_n), every
  * byte outside printable ASCII or a quote or backslash as '_', always ended
@@ -107,6 +110,15 @@ esp_err_t vittil_round(esp_err_t (*once)(int *status), const char *what, int *st
 /* One scheduled ping, {"device_id","fw_version","build_id"} to
  * /api/ping through the round. */
 void vittil_ping_round(void);
+
+#if CONFIG_VITTIL_JS_CRASH
+/* The JavaScript record (vittil_js.c); called from the SDK's task only.
+ * round sends the record waiting in the slot, if any, through vittil_round
+ * and calls its `done`; wait is vTaskDelay(ticks) that runs a round whenever
+ * vittil_js_send wakes it, then waits out the rest. */
+void vittil_js_round(void);
+void vittil_js_wait(TickType_t ticks);
+#endif
 
 /* The upload (vittil_upload.c); called from vittil.c. */
 

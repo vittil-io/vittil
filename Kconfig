@@ -55,6 +55,15 @@ menu "Vittil"
                 its own.
     endchoice
 
+    config VITTIL_PING
+        bool "Ping: the device says who it is on an interval"
+        default y
+        help
+            On, the device pings the server at boot and every
+            VITTIL_PING_INTERVAL_S after, and the dashboard shows it Live
+            or Offline. Off, no ping is sent: the SDK sends the
+            boot's crash report and nothing else.
+
     config VITTIL_PING_INTERVAL_S
         int "Ping interval, in seconds"
         range 60 86400
@@ -63,6 +72,16 @@ menu "Vittil"
             The device says who it is this often; the dashboard shows it
             Live, and Offline after a day of silence. The first ping is at
             boot.
+
+    config VITTIL_JS_CRASH
+        bool "JavaScript crashes: send a JavaScript runtime's crash record"
+        default n
+        help
+            For a JavaScript runtime on top of the SDK (the Moddable
+            module turns this on). Adds vittil_js_send() (vittil_js.h):
+            the runtime hands over a crash record and the SDK's task
+            sends it after the boot's own report. Off, nothing of it is
+            built.
 
     config VITTIL_LOG_RING_BYTES
         int "Log ring, bytes of the latest log lines kept for the dump"

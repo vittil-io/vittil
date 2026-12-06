@@ -55,13 +55,21 @@ esp_err_t vittil_identity_init(void)
         ESP_LOGE(TAG, "no app descriptor");
         return ESP_FAIL;
     }
+    strlcpy(vittil_ping.build_id, esp_app_get_elf_sha256_str(), sizeof(vittil_ping.build_id));
+    if (vittil_ping.fw_version[0]) {
+        return ESP_OK; /* set by vittil_set_version */
+    }
     /* the version is the user's text (PROJECT_VER, a git tag may hold a quote) */
     vittil_json_safe(vittil_ping.fw_version, sizeof(vittil_ping.fw_version), d->version, sizeof(d->version));
-    strlcpy(vittil_ping.build_id, esp_app_get_elf_sha256_str(), sizeof(vittil_ping.build_id));
     if (strncmp(vittil_ping.fw_version, d->version, sizeof(d->version)) != 0) {
         ESP_LOGD(TAG, "fw version %.32s sent as %s (JSON-safe)", d->version, vittil_ping.fw_version);
     }
     return ESP_OK;
+}
+
+void vittil_identity_set_version(const char *version)
+{
+    vittil_json_safe(vittil_ping.fw_version, sizeof(vittil_ping.fw_version), version, sizeof(vittil_ping.fw_version));
 }
 
 void vittil_json_safe(char *dst, size_t n, const char *src, size_t src_n)

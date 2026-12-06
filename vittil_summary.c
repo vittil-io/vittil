@@ -103,6 +103,13 @@ __attribute__((constructor)) static void summary_ident(void)
     }
 }
 
+void vittil_summary_set_fw(const char *fw)
+{
+    if (fw) {
+        strlcpy(s_fw, fw, sizeof(s_fw));
+    }
+}
+
 /* ---- the panic side (IRAM) --------------------------------------------- */
 
 static IRAM_ATTR uint32_t sum_crc(const vittil_summary_t *s)
@@ -390,6 +397,11 @@ const vittil_summary_t *vittil_summary_get(void)
 bool vittil_summary_boot(void)
 {
     return false;
+}
+
+void vittil_summary_set_fw(const char *fw)
+{
+    (void)fw;
 }
 
 void vittil_summary_log(void)

@@ -25,7 +25,11 @@
 		"esp32": {
 			"dependency": [
 				{ "namespace": "vittil-io", "name": "vittil", "version": "^0.1.7" }
-			]
+			],
+			"esp32Config": {
+				"CONFIG_VITTIL_TRANSPORT_APP": "y",
+				"CONFIG_VITTIL_JS_CRASH": "y"
+			}
 		},
 		"...": {
 			"error": "the vittil module runs on ESP32 only"

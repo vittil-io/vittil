@@ -301,12 +301,14 @@ uploaded, and the global and static variables in the dump.
 Under Advanced, each with its help in menuconfig:
 
     CONFIG_VITTIL_ELF_UPLOAD         y      upload the ELF at every build that changes it
+    CONFIG_VITTIL_PING               y      the ping; n sends the crash report and nothing else
     CONFIG_VITTIL_PING_INTERVAL_S    1800   seconds between pings
     CONFIG_VITTIL_LOG_RING_BYTES     2048   log kept for the coredump, about 25 lines
     CONFIG_VITTIL_WRITER             y      fit the dump to the partition, with the variables
     CONFIG_VITTIL_SUMMARY            y      a crash summary when there is no coredump
     CONFIG_VITTIL_SUMMARY_LOG_BYTES  512    log kept in a crash summary, about six lines
     CONFIG_VITTIL_TRANSPORT_APP      n      send through the application's own transport
+    CONFIG_VITTIL_JS_CRASH           n      send a JavaScript runtime's crash record
 
 ### Transport
 
@@ -349,6 +351,23 @@ is under 200 bytes, a coredump's up to the partition's size, written in
 pieces of 3,072 bytes. `vittil_start()` refuses to start until a transport
 is registered. The URL is `https://app.vittil.io/api/...`; the transport
 verifies the server itself.
+
+### Key and version at run time
+
+An application that does not have its key at build time, or whose version
+is not the app descriptor's (`PROJECT_VER`), sets them before
+`vittil_start()`:
+
+```c
+vittil_set_key("ecr_...");    /* in place of CONFIG_VITTIL_PROJECT_KEY */
+vittil_set_version("1.2.0");  /* sent with every crash and ping */
+vittil_start();
+```
+
+Both are copied. A key that is not a Vittil project key, or an empty
+version, is refused with `ESP_ERR_INVALID_ARG` and one log line, and
+nothing changes; after `vittil_start()` both return `ESP_ERR_INVALID_STATE`.
+The build uploads the ELF only with the key in `CONFIG_VITTIL_PROJECT_KEY`.
 
 ### Your own logger
 
@@ -393,6 +412,28 @@ if (vittil_crash_summary(&summary)) {
 
 `vittil_log_line()` works without `vittil_start()` too, so the runtime's own
 log lines ride in the summary.
+
+### A JavaScript runtime's crash record
+
+A JavaScript runtime on top of the SDK (the [Moddable module](moddable) is
+one) catches its own failures and hands the SDK the record to send. Set
+`CONFIG_VITTIL_JS_CRASH=y`; off, nothing of it is built:
+
+```c
+#include "vittil_js.h"
+
+static void sent(int status, void *arg); /* the HTTP status, -1 when not sent */
+
+vittil_js_send(body, sent, NULL); /* the whole JSON body for /api/crashes */
+```
+
+The SDK's task posts it after the boot's own report when it is handed over
+before that has finished (before `vittil_start()` too), otherwise at once,
+with the SDK's key, its wait for the network and its retries. The body
+stays unchanged until `sent` is called, on the SDK's task. One record at a
+time: a second before the first has ended is refused with
+`ESP_ERR_INVALID_STATE`. With a NULL body nothing is sent and `sent` only
+says the round has ended.
 
 ## Log lines
 

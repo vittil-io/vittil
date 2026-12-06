@@ -16,9 +16,15 @@
 # prints, bootloader_support for esp_app_format.h, which espcoredump's
 # private port header includes.
 idf_build_get_property(vittil_arch IDF_TARGET_ARCH)
+# vittil_js.c, a JavaScript crash record through the SDK's task, only with
+# CONFIG_VITTIL_JS_CRASH.
+if(CONFIG_VITTIL_JS_CRASH)
+    set(vittil_js "vittil_js.c")
+endif()
 idf_component_register(SRCS "vittil.c" "vittil_ping.c" "vittil_transport.c"
                             "vittil_upload.c" "vittil_qemu_eth.c"
                             "vittil_record.c" "vittil_writer.c" "vittil_summary.c"
+                            ${vittil_js}
                        INCLUDE_DIRS "include"
                        LDFRAGMENTS linker.lf
                        PRIV_REQUIRES esp_http_client esp_netif esp_event esp_eth

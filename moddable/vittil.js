@@ -7,14 +7,17 @@
  *
  * A JavaScript failure (unhandled exception or rejection, memory full) is
  * caught by the XS abort hook and saved to flash; a native crash is kept by
- * the Vittil ESP-IDF component in RTC memory. The next start sends both
- * through the app's own send.
+ * the Vittil ESP-IDF component. The next start hands the JavaScript record
+ * to the component, whose task sends both (and its ping) through the app's
+ * own send.
  */
 
 import resetReason from "resetReason";
 
-function nativeSummary() { return native("xs_vittil_summary").call(this); }
-function nativeSummaryClear() { return native("xs_vittil_summary_clear").call(this); }
+function nativeStart(key, version, streams, onRequest, onDone) { return native("xs_vittil_start").call(this, key, version, streams, onRequest, onDone); }
+function nativeSend(body) { return native("xs_vittil_send").call(this, body); }
+function nativeAnswer(status) { return native("xs_vittil_answer").call(this, status); }
+function nativeRead(count) { return native("xs_vittil_read").call(this, count); }
 function nativeLogLine(line) { return native("xs_vittil_log_line").call(this, line); }
 function nativeFrames() { return native("xs_vittil_frames").call(this); }
 function nativeUptime() { return native("xs_vittil_uptime").call(this); }
@@ -24,7 +27,6 @@ const DOMAIN = "vittil";
 const LOG_MAX = 1024;
 const LINE_MAX = 256;		// a trace() line still waiting for its newline
 const STACK_MAX = 1536;
-const SERVER = "https://app.vittil.io";
 
 /* esp_reset_reason_t in order, named as the C SDK names them. */
 const RESETS = Object.freeze(["UNKNOWN", "POWERON", "EXT", "SW", "PANIC", "INT_WDT", "TASK_WDT", "WDT", "DEEPSLEEP",
@@ -37,8 +39,10 @@ let eventId;	// made at start, written as is at a failure; the device id joins i
 let tail = "";	// the log tail, kept whole so the hook writes it without building it
 let pending = "";	// trace() prints no newline of its own: the text after the last one waits here
 let captured = false;	// the first failure of a boot is the record; what it sets off is not
-let delivering = false;
 let started;	// the Promise start() returned
+let round;		// the Promise of the round in flight, and its resolve
+let ended;
+let last;		// the round's last /api/crashes status
 
 function hex32() {
 	return ((Math.random() * 0x100000000) >>> 0).toString(16).padStart(8, "0");
@@ -160,16 +164,6 @@ function bodyOf(record) {
 	return JSON.stringify(body);
 }
 
-/* A native crash: the component's summary as the C SDK sends it, its event
- * id from the summary's CRC32 so a retry is the same crash. */
-function summaryBodyOf(summary) {
-	const body = facts(`s${summary.crc.toString(16).padStart(8, "0")}`, summary.build);
-	if (summary.uptime > 0)
-		body.uptime_ms = summary.uptime;
-	body.summary_b64 = new Uint8Array(summary.bytes).toBase64();
-	return JSON.stringify(body);
-}
-
 function statusOf(answer) {
 	if (typeof answer === "number")
 		return answer;
@@ -177,62 +171,81 @@ function statusOf(answer) {
 }
 
 /* 2xx is delivered; any other 4xx but 429 is the server's final answer, so
- * the report is dropped instead of sent forever; anything else is kept for
+ * the record is dropped instead of sent forever; anything else is kept for
  * the next flush or start. */
 function settled(status) {
 	return status >= 200 && status < 500 && status !== 429;
 }
 
-//  send that throws (no network, no route, TLS) is kept for the next try
-async function post(body) {
-	const headers = { "Authorization": `Bearer ${options.key}`, "Content-Type": "application/json" };
+/* One request of the component's (the boot's report, the JavaScript record,
+ * the ping) through the app's send. body is a string, or for a coredump the
+ * length of a body that the app's sendStream reads in pieces. A send that
+ * throws (no network, no route, TLS) is no answer: the component tries again. */
+async function onRequest(url, auth, body) {
+	let status, reading = typeof body === "number";
 	try {
-		return statusOf(await options.send(`${options.server ?? SERVER}/api/crashes`, headers, body));
+		const headers = { "Content-Type": "application/json" };
+		if (auth)
+			headers.Authorization = auth;
+		if (options.server)
+			url = options.server + url.slice(url.indexOf("/api/"));
+		if (reading) {
+			headers["Content-Length"] = String(body);
+			status = statusOf(await options.sendStream(url, headers, (count) => {
+				if (!reading)
+					throw new Error("Vittil: the request has ended");
+				return nativeRead(count);
+			}));
+		}
+		else
+			status = statusOf(await options.send(url, headers, body));
 	}
 	catch {
 	}
+	reading = false;
+	if (url.endsWith("/api/crashes"))
+		last = status;
+	nativeAnswer(typeof status === "number" ? status : -1);
 }
 
-/* The JavaScript record first, then a native crash's summary; the status
- * of the last post, undefined when nothing waited or the send failed. */
-async function deliver() {
-	if (delivering)
-		return;
-	delivering = true;
-	try {
-		let status;
-		const record = readRecord();
-		if (record) {
-			status = await post(bodyOf(record));
-			if (settled(status))
-				clearRecord();
-		}
-		const summary = nativeSummary();
-		if (summary) {
-			status = await post(summaryBodyOf(summary));
-			if (settled(status))
-				nativeSummaryClear();
-		}
-		return status;
-	}
-	finally {
-		delivering = false;
-	}
+/* The round has ended; status is the record's, -1 when none was sent. */
+function onDone(status) {
+	if (settled(status))
+		clearRecord();
+	const resolve = ended;
+	round = ended = undefined;
+	resolve(last);
+}
+
+/* One round: the waiting record, if any, to the component's task. The
+ * Promise is of the round's last /api/crashes status, undefined when
+ * nothing waited or no answer came. */
+function deliver() {
+	if (round)
+		return round;
+	const record = readRecord();
+	if (nativeSend(record ? bodyOf(record) : undefined))
+		return Promise.resolve();		// not taken: no memory for it now
+	last = undefined;
+	round = new Promise((resolve) => { ended = resolve; });
+	return round;
 }
 
 const Vittil = {
 	start(opts) {
 		if (started)
 			return started;
-		if (typeof opts?.key !== "string" || typeof opts?.version !== "string" || !opts.version || typeof opts?.send !== "function")
-			throw new TypeError("Vittil.start needs { key, version, send }");
+		if (typeof opts?.version !== "string" || !opts.version || typeof opts?.send !== "function" || ((opts.key !== undefined) && (typeof opts.key !== "string")) || ((opts.sendStream !== undefined) && (typeof opts.sendStream !== "function")))
+			throw new TypeError("Vittil.start needs { version, send }, and key as a string and sendStream as a function when given");
 		options = opts;
 		store = device.keyValue.open({ path: DOMAIN, format: "string" });
 		eventId = hex32();
 		prior = globalThis.abort;
 		globalThis.abort = onAbort;
 		tapTrace();
-		started = deliver();
+		started = deliver();		// before the component starts, so the record goes in its first round
+		if (nativeStart(opts.key, opts.version, opts.sendStream !== undefined, onRequest, onDone) && round)
+			onDone(-1);		// not started (the component logged why): nothing is sent this boot
 		return started;
 	},
 	flush() {

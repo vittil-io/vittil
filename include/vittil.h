@@ -69,6 +69,21 @@ typedef struct vittil_transport_s {
  * line) until a transport is registered. */
 esp_err_t vittil_set_transport(const vittil_transport_t *t);
 
+/* The project key at run time, for an application that does not have it at
+ * build time in CONFIG_VITTIL_PROJECT_KEY. Before vittil_start(); the key
+ * is copied and used in place of the config's. ESP_ERR_INVALID_ARG for NULL
+ * or anything that is not a Vittil project key ("ecr_" and 43 characters;
+ * one log line naming the length, never the key; nothing changed);
+ * ESP_ERR_INVALID_STATE after vittil_start(). */
+esp_err_t vittil_set_key(const char *key);
+
+/* The firmware version at run time, for an application whose version is
+ * not the app descriptor's (PROJECT_VER). Before vittil_start(); copied,
+ * up to 31 bytes, and sent with every crash and ping from then on.
+ * ESP_ERR_INVALID_ARG for NULL or "" (one log line, nothing changed);
+ * ESP_ERR_INVALID_STATE after vittil_start(). */
+esp_err_t vittil_set_version(const char *version);
+
 /* The application's own log line, into the tail the crash report carries.
  * ESP_LOGx lines arrive by themselves: the SDK hooks esp_log's vprintf at
  * vittil_start(). A logger that owns that hook itself, or prints by its

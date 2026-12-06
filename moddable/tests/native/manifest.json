@@ -17,9 +17,11 @@
 			"async": 1
 		}
 	},
+	"esp32Config": {
+		"CONFIG_VITTIL_PROJECT_KEY": "\"ecr_your_project_key\""
+	},
 	"config": {
 		"vittil": {
-			"key": "ecr_your_project_key",
 			"server": "https://app.vittil.io",
 			"version": "1.0.0"
 		}
