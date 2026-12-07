@@ -84,7 +84,7 @@ listed under What it catches), so the pings are the device's history: the
 dashboard keeps a device's last 12 readings, and a crash keeps the readings
 from before it under each of its values. A shorter interval gives a finer
 history. The values are read when the ping is built and written into its
-body, about 400 bytes more in the request; nothing is kept in memory for
+body, about 300 bytes more in the request; nothing is kept in memory for
 them between pings.
 
 ## Coredump
