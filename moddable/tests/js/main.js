@@ -1,7 +1,8 @@
 /*
  * JavaScript failures, end to end. Each boot with nothing waiting fails with
  * the next kind (exception, rejection, memory full), each from a few calls
- * deep in a small sensor loop with its trace() lines before it; the boot
+ * deep in a small sensor loop, after three cycles that work, with their
+ * log lines before it; the boot
  * after sends the record over Moddable's own fetch and TLS. Stops after five
  * turns: memory full once, the other two twice, rarer as on a real device. A rejection carries the error's stack, made where it was
  * thrown, but no variables: XS reports it at its next garbage collection,
@@ -96,7 +97,7 @@ async function uploadReadings(cycle, readings) {
 function keepHistory(history, cycle) {
 	const block = new ArrayBuffer(512);
 	history.push(block);
-	if ((history.length % 64) === 0)
+	if ((history.length % 16) === 0)
 		console.log(`history: ${history.length} blocks at cycle ${cycle}`);
 }
 
@@ -132,8 +133,12 @@ else {
 	let cycle = 0;
 	Timer.repeat(function tick() {
 		cycle++;
-		if (cycle < 3)
-			console.log(`cycle ${cycle}: idle, heap ok`);
+		if (cycle < 4) {
+			// the cycles that work, so a failure's log shows what led up to it
+			console.log(`cycle ${cycle}: reading sensors`);
+			const readings = readSensors(cycle, 2);
+			console.log(`cycle ${cycle}: ${readings.length} readings ok`);
+		}
 		else
 			runCycle(KINDS[turn], cycle);
 	}, 100);
