@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "vittil.h"
 #include "vittil_priv.h"
 
 static const char *TAG = "vittil";
@@ -100,22 +101,45 @@ const char *vittil_build_id(void)
     return vittil_ping.build_id;
 }
 
-/* The body, {"device_id","fw_version","build_id"}; the server fills `at`
- * with its own clock. 46 bytes of JSON around at most 12 + 31 + 64 of
- * values, so 160 holds the longest. */
+/* The body, {"device_id","fw_version","build_id","instrumentation"}; the
+ * server fills `at` with its own clock. The instrumentation is the memory
+ * as this ping finds it, name=value pairs with a tab between them (written
+ * as its JSON escape): the system heap's three from vittil_heap(), then
+ * what a runtime on top adds (vittil_js_instrumentation). Each ping is one
+ * reading, so the pings are the device's history. 67 bytes of JSON around
+ * at most 12 + 31 + 64 of values, then 76 for the system heap, so 256 holds
+ * the longest; a runtime's own values have VITTIL_PING_MORE bytes after
+ * that. The body is on the task's stack for the length of the send. */
+#if CONFIG_VITTIL_JS_CRASH
+#define VITTIL_PING_MORE 384
+#else
+#define VITTIL_PING_MORE 0
+#endif
+
 static esp_err_t ping_once(int *status)
 {
-    char body[160];
+    char body[256 + VITTIL_PING_MORE];
+    const size_t tail = sizeof("\"}"); /* the body's end, with its 0 */
+    vittil_heap_t heap = {0};
     if (!vittil_ping.device_id[0]) {
         ESP_LOGE(TAG, "ping: no device id");
         return ESP_ERR_NOT_FOUND;
     }
-    int n = snprintf(body, sizeof(body), "{\"device_id\":\"%s\",\"fw_version\":\"%s\",\"build_id\":\"%s\"}",
-                     vittil_ping.device_id, vittil_ping.fw_version, vittil_ping.build_id);
-    if (n < 0 || n >= (int)sizeof(body)) {
+    vittil_heap(&heap);
+    int n = snprintf(body, sizeof(body),
+                     "{\"device_id\":\"%s\",\"fw_version\":\"%s\",\"build_id\":\"%s\","
+                     "\"instrumentation\":\"system_free=%u\\tsystem_min_free=%u\\tsystem_largest=%u",
+                     vittil_ping.device_id, vittil_ping.fw_version, vittil_ping.build_id, (unsigned)heap.free,
+                     (unsigned)heap.min_free, (unsigned)heap.largest);
+    if (n < 0 || n + tail > sizeof(body)) {
         ESP_LOGE(TAG, "ping body too long (%d), not sent", n);
         return ESP_ERR_INVALID_SIZE;
     }
+#if CONFIG_VITTIL_JS_CRASH
+    size_t more = vittil_js_stats(body + n, sizeof(body) - tail - n);
+    n += (more <= sizeof(body) - tail - n) ? more : 0; /* a count past the room given is not believed */
+#endif
+    memcpy(body + n, "\"}", tail);
     return vittil_post_small("/api/ping", body, "ping", status);
 }
 

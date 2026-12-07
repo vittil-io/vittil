@@ -215,7 +215,9 @@ starts one task. The task:
   otherwise); a crash summary is sent when there is no coredump; a crash
   reset that left neither is reported with its reset reason;
 - then pings the server every 30 minutes, so the device shows Live, and
-  Offline after a day of silence.
+  Offline after a day of silence. Each ping carries the system heap as it
+  is then (free, least free since boot, largest block): the device's page
+  shows the last 12 readings, and a crash keeps the readings from before it.
 
 `vittil_start()` never blocks. Call it once, before or after your network is
 up: the task waits for the network and never brings it up itself. Set the
@@ -347,7 +349,7 @@ void app_main(void)
 ```
 
 Vittil calls them from its own task, one request at a time: a ping's body
-is under 200 bytes, a coredump's up to the partition's size, written in
+is under 256 bytes, a coredump's up to the partition's size, written in
 pieces of 3,072 bytes. `vittil_start()` refuses to start until a transport
 is registered. The URL is `https://app.vittil.io/api/...`; the transport
 verifies the server itself.

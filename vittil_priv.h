@@ -107,7 +107,7 @@ const char *vittil_build_id(void);
  * the last status. Called from the SDK's task only. */
 esp_err_t vittil_round(esp_err_t (*once)(int *status), const char *what, int *status);
 
-/* One scheduled ping, {"device_id","fw_version","build_id"} to
+/* One scheduled ping, {"device_id","fw_version","build_id","instrumentation"} to
  * /api/ping through the round. */
 void vittil_ping_round(void);
 
@@ -118,6 +118,9 @@ void vittil_ping_round(void);
  * vittil_js_send wakes it, then waits out the rest. */
 void vittil_js_round(void);
 void vittil_js_wait(TickType_t ticks);
+/* The runtime's values for the ping (vittil_js_instrumentation): the bytes
+ * written at dst, at most n; 0 when no runtime gave any. */
+size_t vittil_js_stats(char *dst, size_t n);
 #endif
 
 /* The upload (vittil_upload.c); called from vittil.c. */

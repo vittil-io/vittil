@@ -52,7 +52,8 @@ esp_err_t vittil_start(void);
  * reads the answer and returns the HTTP status, or -1 when no answer
  * came; with whole false the body is short, so it only frees and returns
  * -1. The SDK calls them from its own task only, one request at a time,
- * the ping's body under 200 bytes and a coredump's up to the partition's
+ * the ping's body under 256 bytes (640 with a JavaScript runtime's
+ * instrumentation in it) and a coredump's up to the partition's
  * size in pieces of 3,072 bytes. */
 typedef struct vittil_transport_s {
     esp_err_t (*begin)(const char *url, const char *auth, size_t len, void **handle);
@@ -113,6 +114,18 @@ typedef struct {
  * the server has them. */
 bool vittil_crash_summary(vittil_crash_summary_t *out);
 void vittil_crash_summary_clear(void);
+
+/* The system heap right now, in bytes: what every ping carries, and what a
+ * runtime on top of the SDK puts beside its own numbers in a failure's
+ * report (the Moddable module does). Any task; not from an interrupt or a
+ * panic. */
+typedef struct {
+    size_t free;         /* free now */
+    size_t min_free;     /* the least free since boot */
+    size_t largest;      /* the largest block that can still be allocated */
+} vittil_heap_t;
+
+void vittil_heap(vittil_heap_t *out);
 
 #ifdef __cplusplus
 }

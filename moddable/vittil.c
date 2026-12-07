@@ -2,9 +2,10 @@
  * The module's native part: the device id and the uptime as the C SDK reads
  * them, the calls into the Vittil ESP-IDF component (start it with the
  * app's send as its transport, hand it the JavaScript record, add a log
- * line to the ring a native crash's report carries), and frames(), which
- * reads the JavaScript frames still on the XS stack while the abort hook
- * runs.
+ * line to the ring a native crash's report carries), frames(), which reads
+ * the JavaScript frames still on the XS stack while the abort hook runs,
+ * and instrumentation(), the memory and open resources at that moment,
+ * which each ping of the component's carries too.
  */
 
 #include "xsAll.h"
@@ -16,6 +17,9 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#if MODINSTRUMENTATION
+	#include "modInstrumentation.h"
+#endif
 #include "vittil.h"
 #include "vittil_js.h"
 
@@ -66,7 +70,12 @@ static struct {
 	size_t left;
 	int status;
 	char *record;				/* the JavaScript record the component holds, until its done */
+	char *stats;				/* a ping's body, where the XS task writes this machine's values */
+	size_t room, wrote;
+	bool reading;				/* the XS task has not written them yet */
 } vt;
+
+static size_t vt_ping_stats(char *dst, size_t n);	/* this machine's values for a ping, below */
 
 /* to the XS task; its queue is short in a debug build, so a full one is tried again */
 static void vt_post(modMessageDeliver callback, int value)
@@ -257,6 +266,7 @@ void xs_vittil_start(xsMachine *the)
 		vittil_set_key(xsmcToString(xsArg(0)));
 	vittil_set_version(xsmcToString(xsArg(1)));
 	vittil_set_transport(&transport);
+	vittil_js_instrumentation(vt_ping_stats);
 	xsmcSetInteger(xsResult, vittil_start());
 }
 
@@ -745,4 +755,98 @@ void xs_vittil_frames(xsMachine *the)
 	}
 	if (vtOut[0])
 		xsmcSetString(xsResult, vtOut);
+}
+
+/*
+ * instrumentation(): what the device held when the failure happened, as text,
+ * tab-separated name=value: "system_free=182340<TAB>chunk_used=30112...".
+ * Bytes, but for the keys and the last three, which are counts.
+ *
+ * The system heap is the component's vittil_heap(). The chunk heap, the slot
+ * heap, the stack and the keys are the XS machine's own fields, there in
+ * every build. The open sockets, timers and files are Moddable's counters,
+ * which only an instrumented build keeps (mcconfig -i or -d): another build
+ * sends the line without them.
+ */
+typedef struct {
+	char *at, *end;			/* where the next pair goes, and where the room ends */
+	const char *tab;		/* between pairs: a tab, or its JSON escape inside a ping's body */
+	bool first;				/* nothing written yet: no tab before this pair */
+} vtLine;
+
+/* one name=value pair, whole or not at all */
+static void vt_stat(txMachine *the, vtLine *line, const char *name, size_t value)
+{
+	char tmp[16];
+	const char *text = fxIntegerToString(the, (txInteger)value, tmp, sizeof(tmp));
+	size_t t = line->first ? 0 : c_strlen(line->tab), n = c_strlen(name), v = c_strlen(text);
+	if (t + n + 1 + v > (size_t)(line->end - line->at))
+		return;
+	c_memcpy(line->at, line->tab, t);
+	c_memcpy(line->at + t, name, n);
+	line->at[t + n] = '=';
+	c_memcpy(line->at + t + n + 1, text, v);
+	line->at += t + n + 1 + v;
+	line->first = false;
+}
+
+/* this machine's own values; on the XS task */
+static void vt_stats(txMachine *the, vtLine *line)
+{
+	vt_stat(the, line, "chunk_used", the->currentChunksSize);
+	vt_stat(the, line, "chunk_peak", the->peakChunksSize);
+	vt_stat(the, line, "chunk_size", the->maximumChunksSize);
+	vt_stat(the, line, "slot_used", the->currentHeapCount * sizeof(txSlot));
+	vt_stat(the, line, "slot_peak", the->peakHeapCount * sizeof(txSlot));
+	vt_stat(the, line, "slot_size", the->maximumHeapCount * sizeof(txSlot));
+	vt_stat(the, line, "stack_used", (the->stackTop - the->stack) * sizeof(txSlot));
+	vt_stat(the, line, "stack_size", (the->stackTop - the->stackBottom) * sizeof(txSlot));
+	vt_stat(the, line, "keys_used", the->keyIndex - the->keyOffset - the->keyholeCount);
+	vt_stat(the, line, "keys_size", the->keyCount - the->keyOffset);
+#if MODINSTRUMENTATION
+	vt_stat(the, line, "sockets", modInstrumentationGet(the, NetworkSockets));
+	vt_stat(the, line, "timers", modInstrumentationGet(the, Timers));
+	vt_stat(the, line, "files", modInstrumentationGet(the, Files));
+#endif
+}
+
+void xs_vittil_instrumentation(xsMachine *the)
+{
+	vtLine line = { vtOut, vtOut + sizeof(vtOut) - 1, "\t", true };
+	vittil_heap_t heap;
+	vittil_heap(&heap);
+	vt_stat(the, &line, "system_free", heap.free);
+	vt_stat(the, &line, "system_min_free", heap.min_free);
+	vt_stat(the, &line, "system_largest", heap.largest);
+	vt_stats(the, &line);
+	*line.at = 0;
+	xsmcSetString(xsResult, vtOut);		/* the one allocation, after every value is read */
+}
+
+/*
+ * The same values in each ping. The component's task builds the ping's body
+ * with the system heap in it and calls vt_ping_stats for the rest; the
+ * machine's fields are read on the XS task, which the component's task
+ * waits for as it does for a send's answer.
+ */
+static void vt_stats_read(void *the, void *refcon, uint8_t *message, uint16_t messageLength)
+{
+	vtLine line = { vt.stats, vt.stats + vt.room, "\\t", false };
+	vt_stats(the, &line);
+	vt.wrote = line.at - vt.stats;
+	vt.reading = false;
+	xSemaphoreGive(vt.wake);
+}
+
+/* on the component's task */
+static size_t vt_ping_stats(char *dst, size_t n)
+{
+	vt.stats = dst;
+	vt.room = n;
+	vt.wrote = 0;
+	vt.reading = true;
+	vt_post(vt_stats_read, 0);
+	while (vt.reading)
+		xSemaphoreTake(vt.wake, portMAX_DELAY);
+	return vt.wrote;
 }

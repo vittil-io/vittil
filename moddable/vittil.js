@@ -20,6 +20,7 @@ function nativeAnswer(status) { return native("xs_vittil_answer").call(this, sta
 function nativeRead(count) { return native("xs_vittil_read").call(this, count); }
 function nativeLogLine(line) { return native("xs_vittil_log_line").call(this, line); }
 function nativeFrames() { return native("xs_vittil_frames").call(this); }
+function nativeInstrumentation() { return native("xs_vittil_instrumentation").call(this); }
 function nativeUptime() { return native("xs_vittil_uptime").call(this); }
 function nativeDeviceId() { return native("xs_vittil_device_id").call(this); }
 
@@ -60,11 +61,14 @@ function stackOf(exception) {
  * record; the stack and the time come after, each allowed to fail. */
 function capture(message, exception) {
 	const up = String(nativeUptime());	// the moment of the failure, before the writes
+	let state;
+	try { state = nativeInstrumentation(); } catch {}	// memory and open resources as the failure left them
 	store.write("event", eventId);
 	store.write("log", tail);
 	store.write("kind", message);		// a record exists once kind is written
 	try { store.write("stack", stackOf(exception) ?? ""); } catch {}
 	try { store.write("frames", nativeFrames() ?? ""); } catch {}	// vittil.c bounds it (VT_OUT): no copy made here
+	try { store.write("state", state ?? ""); } catch {}
 	try { store.write("at", String(Date.now())); } catch {}
 	try { store.write("up", up); } catch {}
 }
@@ -122,6 +126,7 @@ function readRecord() {
 		event: store.read("event"),
 		stack: store.read("stack"),
 		frames: store.read("frames"),
+		state: store.read("state"),
 		log: store.read("log"),
 		at: store.read("at"),
 		up: store.read("up"),
@@ -129,7 +134,7 @@ function readRecord() {
 }
 
 function clearRecord() {
-	for (const key of ["kind", "event", "stack", "frames", "log", "at", "up"])
+	for (const key of ["kind", "event", "stack", "frames", "state", "log", "at", "up"])
 		store.delete(key);
 }
 
@@ -155,6 +160,8 @@ function bodyOf(record) {
 		body.js_stack = record.stack;
 	if (record.frames)
 		body.js_frames = record.frames;
+	if (record.state)
+		body.js_instrumentation = record.state;
 	if (record.log)
 		body.log = record.log;
 	if (Number(record.up) > 0)

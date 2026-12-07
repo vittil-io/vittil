@@ -24,7 +24,7 @@
 	"platforms": {
 		"esp32": {
 			"dependency": [
-				{ "namespace": "vittil-io", "name": "vittil", "version": "^0.1.7" }
+				{ "namespace": "vittil-io", "name": "vittil", "version": "^0.1.8" }
 			],
 			"esp32Config": {
 				"CONFIG_VITTIL_TRANSPORT_APP": "y",

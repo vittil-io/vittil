@@ -12,6 +12,7 @@
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -238,4 +239,14 @@ esp_err_t vittil_start(void)
     }
     vittil_sdk.started = true;
     return ESP_OK;
+}
+
+void vittil_heap(vittil_heap_t *out)
+{
+    if (!out) {
+        return;
+    }
+    out->free = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    out->min_free = heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
+    out->largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
 }

@@ -19,7 +19,18 @@ static struct {
     vittil_js_done_t done;
     void *arg;
     TaskHandle_t task;     /* the SDK's task, once it has looked at the slot */
+    vittil_js_stats_t stats; /* the runtime's values for the ping; set before vittil_start(), read by the task */
 } js;
+
+void vittil_js_instrumentation(vittil_js_stats_t stats)
+{
+    js.stats = stats;
+}
+
+size_t vittil_js_stats(char *dst, size_t n)
+{
+    return (js.stats && dst) ? js.stats(dst, n) : 0;
+}
 
 esp_err_t vittil_js_send(const char *body, vittil_js_done_t done, void *arg)
 {

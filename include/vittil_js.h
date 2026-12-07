@@ -28,6 +28,16 @@ typedef void (*vittil_js_done_t)(int status, void *arg);
  * blocks; any task. */
 esp_err_t vittil_js_send(const char *body, vittil_js_done_t done, void *arg);
 
+/* The runtime's own instrumentation for the ping, beside the system heap's
+ * that the SDK sends. Called from the SDK's task as each ping's body is
+ * built: it writes its values at `dst` as name=value pairs, each one after
+ * a tab written as its JSON escape (backslash, t), whole pairs only, at
+ * most `n` bytes and no 0 after them, and returns the bytes written. It may
+ * wait for the runtime's own task, as a send does. Set once, before
+ * vittil_start(); NULL (the default) adds nothing. */
+typedef size_t (*vittil_js_stats_t)(char *dst, size_t n);
+void vittil_js_instrumentation(vittil_js_stats_t stats);
+
 #ifdef __cplusplus
 }
 #endif

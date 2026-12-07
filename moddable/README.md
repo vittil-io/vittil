@@ -79,6 +79,14 @@ one line to the app's manifest:
 
 `CONFIG_VITTIL_PING_INTERVAL_S` sets the interval in seconds (1800).
 
+Each ping carries the instrumentation as it is at that moment (the values
+listed under What it catches), so the pings are the device's history: the
+dashboard keeps a device's last 12 readings, and a crash keeps the readings
+from before it under each of its values. A shorter interval gives a finer
+history. The values are read when the ping is built and written into its
+body, about 400 bytes more in the request; nothing is kept in memory for
+them between pings.
+
 ## Coredump
 
 By default a native crash arrives as a crash summary and the partition table
@@ -124,6 +132,11 @@ only when its whole body fits in memory; otherwise it stays in flash.
       failing frames' arguments and locals, read from the XS stack while the
       hook runs (before the unwind): a short value each, a plain object's
       first fields. Not on a rejection, whose frames are gone by then.
+      And what the device held at that moment: the system heap (free, least
+      free since boot, largest block), the XS chunk heap and slot heap (used,
+      peak, size), the stack and the keys (used, size), and in an
+      instrumented build (mcconfig -i or -d) the open sockets, timers and
+      files.
     native crash:
       a panic in C. Caught by the Vittil ESP-IDF component (pulled in by the
       manifest from the ESP Registry), kept in RTC memory, no core dump
@@ -143,8 +156,9 @@ next boot.
     vittil.js       the module
     vittil.c        the calls into the ESP-IDF component (its start, with
                     the app's send as its transport, whole or streamed,
-                    and the JavaScript record), and frames(), the frame
-                    walk (uses XS's internal xsAll.h)
+                    and the JavaScript record), frames(), the frame walk,
+                    and instrumentation(), the memory numbers, at a failure
+                    and in each ping (both use XS's internal xsAll.h)
     manifest.json   storage, the abort hook, the component and its two
                     settings (the app's transport, the JavaScript record),
                     and the root certificates app.vittil.io chains to
