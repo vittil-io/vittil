@@ -31,6 +31,15 @@
 #define VITTIL_SUMMARY_STACK 1024 /* no frame walk on RISC-V: the top of the stack for the server */
 #endif
 
+/* The exception field's values: panic_exception_t's, where ESP-IDF has that
+ * type (4.2 on; vittil_summary.c holds them equal at compile time), and the
+ * same numbers set by the SDK on the releases before it. */
+#define VITTIL_EXC_DEBUG 0 /* an unhandled debug exception */
+#define VITTIL_EXC_IWDT  1 /* the interrupt watchdog */
+#define VITTIL_EXC_TWDT  2 /* the task watchdog set to panic */
+#define VITTIL_EXC_ABORT 3 /* abort() and assert() */
+#define VITTIL_EXC_FAULT 4 /* every CPU fault */
+
 #define VITTIL_SUMMARY_F_PSEUDO  1u /* the cause is IDF's pseudo cause (abort, a watchdog) */
 #define VITTIL_SUMMARY_F_LOG_CUT 2u /* the ring held older bytes than the tail: its first line may be partial */
 
@@ -47,7 +56,7 @@ typedef struct {
     uint16_t size;                /* sizeof(vittil_summary_t) */
     uint8_t  arch;                /* 1 Xtensa, 2 RISC-V */
     uint8_t  core;
-    uint8_t  exception;           /* panic_exception_t */
+    uint8_t  exception;           /* VITTIL_EXC_* */
     uint8_t  flags;               /* VITTIL_SUMMARY_F_* */
     uint32_t cause;               /* EXCCAUSE / mcause */
     uint32_t fault_addr;          /* EXCVADDR / mtval */

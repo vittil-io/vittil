@@ -1,0 +1,19 @@
+# The ELF upload after the link in a GNU make build (CONFIG_VITTIL_ELF_UPLOAD;
+# CMakeLists.txt says what it is and does the same in a CMake build).
+# tools/elf_upload.py sends the app's ELF with the key from sdkconfig and
+# writes the stamp only when the server has it, so a build that links nothing
+# new sends nothing and a failed upload is tried again by the next build; it
+# never fails the build. `make flash` runs it as `make all` does. Not in
+# emulator builds, whose server is the emulator's host.
+ifdef CONFIG_VITTIL_ELF_UPLOAD
+ifndef CONFIG_VITTIL_QEMU_ETH
+ifneq ($(call dequote,$(CONFIG_VITTIL_PROJECT_KEY)),)
+VITTIL_ELF_UPLOAD_PY := $(COMPONENT_PATH)/tools/elf_upload.py
+VITTIL_ELF_UPLOAD_STAMP := $(BUILD_DIR_BASE)/vittil_elf_upload.stamp
+$(VITTIL_ELF_UPLOAD_STAMP): $(APP_ELF)
+	$(summary) vittil: ELF upload
+	$(PYTHON) $(VITTIL_ELF_UPLOAD_PY) $< $(SDKCONFIG) $@
+all_binaries: $(VITTIL_ELF_UPLOAD_STAMP)
+endif
+endif
+endif

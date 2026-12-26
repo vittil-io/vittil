@@ -1,13 +1,30 @@
 menu "Vittil"
 
+    # A firmware that carries the SDK as an option of its own defines
+    # VITTIL_HOST_OPTION (a bool, y) in its Kconfig and has its option
+    # select VITTIL_ENABLE. The SDK is then off until that option is on,
+    # whatever sdkconfig the build starts from, and is not asked for here.
+    config VITTIL_ENABLE
+        bool "Build the SDK" if !VITTIL_HOST_OPTION
+        default y if !VITTIL_HOST_OPTION
+        help
+            Off, nothing of the SDK is compiled or linked and the firmware
+            is the one it would be without the component: no hook, no
+            memory, no task. A call to the SDK then does not link.
+
+    if VITTIL_ENABLE
+
     config VITTIL_PROJECT_KEY
         string "Project key"
-        default "$(VITTIL_PROJECT_KEY)"
+        # In a CMake build only: the config tool of a GNU make build
+        # (ESP-IDF 3.3) does not read the environment this way and would
+        # take the text itself as the key.
+        default "$(VITTIL_PROJECT_KEY)" if IDF_CMAKE
         help
             Your project's key, from Settings in the Vittil app: "ecr_" and
             43 characters. Every crash and ping is sent with it. Empty by
             default, or taken from the VITTIL_PROJECT_KEY environment
-            variable when the build first creates sdkconfig (for a CI).
+            variable when a CMake build first creates sdkconfig (for a CI).
             The key can only send crashes and pings into its own project;
             it is never written to the log.
 
@@ -15,7 +32,10 @@ menu "Vittil"
     # the dump's own stack, the first crash of a crash loop kept in flash
     # until it is uploaded, and with vittil's writer the variables (.data and
     # .bss; the writer fits them to the partition, the stock writer would
-    # write nothing once they outgrow it).
+    # write nothing once they outgrow it). A release older than one of these
+    # options has no such symbol and the line does nothing there: the SDK
+    # then does the same itself (the first crash kept, vittil_record.c; the
+    # variables, vittil_writer.c), but for the dump's own stack before 4.3.
     config VITTIL_COREDUMP_DEFAULTS
         bool
         default y
@@ -23,10 +43,25 @@ menu "Vittil"
         select ESP_COREDUMP_FLASH_NO_OVERWRITE if ESP_COREDUMP_ENABLE_TO_FLASH
         select ESP_COREDUMP_CAPTURE_DRAM if VITTIL_WRITER
 
+    # The server's chain ends in a root that is cross-signed by an older one.
+    # From ESP-IDF 6.0 the certificate bundle no longer carries that older
+    # root and refuses the chain unless this option of its own is on; seen
+    # on a board with 6.1. A release before 6.0 has no such symbol and the
+    # line does nothing there.
+    config VITTIL_TLS_DEFAULTS
+        bool
+        default y
+        select MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY if MBEDTLS_CERTIFICATE_BUNDLE && VITTIL_TRANSPORT_IDF
+
     menu "Advanced"
 
+    # A firmware with an HTTP path of its own that the SDK is to send
+    # through defines VITTIL_HOST_TRANSPORT (a bool, y) in its Kconfig: the
+    # application's transport is then the default, whatever sdkconfig the
+    # build starts from.
     choice VITTIL_TRANSPORT
         prompt "Transport"
+        default VITTIL_TRANSPORT_APP if VITTIL_HOST_TRANSPORT
         default VITTIL_TRANSPORT_IDF
         help
             How the SDK reaches the server. The default sends through
@@ -40,7 +75,9 @@ menu "Vittil"
         config VITTIL_TRANSPORT_IDF
             bool "ESP-IDF's HTTP client over https"
             help
-                esp_http_client with ESP-IDF's root certificate bundle.
+                esp_http_client with ESP-IDF's root certificate bundle
+                (before ESP-IDF 4.3, with the root certificate the SDK
+                carries for app.vittil.io).
                 An application that already uses it shares the whole
                 stack with the SDK; one that has no https of its own
                 links it for the SDK.
@@ -98,7 +135,8 @@ menu "Vittil"
         bool "Fit the dump to the coredump partition instead of writing nothing"
         default y
         # not "DATA_FORMAT_ELF": IDF 6.0 has ELF as its only format and no such option
-        depends on ESP_COREDUMP_ENABLE_TO_FLASH && !ESP_COREDUMP_DATA_FORMAT_BIN
+        # the last name: the option on a release before 4.3, where the SDK's is the only ELF writer
+        depends on (ESP_COREDUMP_ENABLE_TO_FLASH && !ESP_COREDUMP_DATA_FORMAT_BIN) || ESP32_ENABLE_COREDUMP_TO_FLASH
         help
             The stock writer writes no dump at all when it is larger than the
             coredump partition. With this on, vittil's writer (the stock ELF
@@ -177,7 +215,8 @@ menu "Vittil"
         depends on MBEDTLS_CERTIFICATE_BUNDLE && VITTIL_TRANSPORT_IDF
         help
             Needed for an https:// server URL. Off only for an http server
-            in a test. With the application's transport the application
+            in a test. From ESP-IDF 4.3; before it the SDK's own root
+            certificate is used and this option has no effect. With the application's transport the application
             verifies the server itself.
 
     config VITTIL_QEMU_ETH
@@ -189,5 +228,7 @@ menu "Vittil"
             with DHCP itself before uploading.
 
     endmenu
+
+    endif # VITTIL_ENABLE
 
 endmenu

@@ -3,8 +3,9 @@
  * feeds it.
  *
  * Two hooks into stock ESP-IDF:
- *   1. __wrap_esp_core_dump_write(): linked in front of the stock coredump
- *      entry with -Wl,--wrap=esp_core_dump_write (panic.c calls it). It
+ *   1. the wrap of the stock coredump entry, linked in front of it with
+ *      -Wl,--wrap (esp_core_dump_write, or esp_core_dump_to_flash before
+ *      ESP-IDF 5.1: the one panic.c calls, named in vittil_idf.h). It
  *      fills the record from the panic_info_t the panic handler hands over,
  *      then calls the stock entry, which writes the dump (through vittil's
  *      writer when CONFIG_VITTIL_WRITER is on, vittil_writer.c).
@@ -26,19 +27,13 @@
 #include <time.h>
 
 #include "sdkconfig.h"
+#define VITTIL_IDF_PANIC_SIDE /* for the fill: the frame, the pointer tests, the abort line, by the release's names */
+#include "vittil_idf.h"
 #include "esp_attr.h"
 #include "esp_log.h"
-#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "esp_private/panic_internal.h"
-#include "esp_memory_utils.h"
-#if __XTENSA__
-#include "xtensa_context.h"
-#else
-#include "riscv/rvruntime-frames.h"
-#endif
 
 #include "vittil_priv.h"
 #include "vittil_summary.h"
@@ -66,11 +61,15 @@ _Static_assert(CONFIG_VITTIL_SUMMARY_LOG_BYTES <= CONFIG_VITTIL_LOG_RING_BYTES,
  * a dump written before the panic path ran (it cannot happen, the fill
  * runs first) still describes itself. With core dumps off there is no dump
  * to ride in and the linker has no such section (an orphan, refused since
- * ESP-IDF 6): plain DRAM. */
-#if CONFIG_ESP_COREDUMP_ENABLE
+ * ESP-IDF 6): plain DRAM. So too on a release before the section (4.1),
+ * where the SDK's writer stores the struct by its own address. */
+#if CONFIG_ESP_COREDUMP_ENABLE && defined(COREDUMP_DRAM_ATTR)
 #define VITTIL_RECORD_ATTR COREDUMP_DRAM_ATTR
+#define VITTIL_RECORD_SECTION 1
+extern int _coredump_dram_start, _coredump_dram_end;
 #else
 #define VITTIL_RECORD_ATTR
+#define VITTIL_RECORD_SECTION 0
 #endif
 static VITTIL_RECORD_ATTR struct {
     vittil_record_t rec;
@@ -96,6 +95,23 @@ static __NOINIT_ATTR struct {
     uint32_t reason;
     uint32_t a, b;
 } vittil_record_noinit;
+
+/* The record's range in the dump: the coredump's DRAM section whole (an
+ * application's own COREDUMP_DRAM_ATTR variables are in it), or the struct
+ * where there is no such section. For the writer, inside the panic. */
+void vittil_record_range(uint32_t *start, uint32_t *len)
+{
+    if (!start || !len) {
+        return;
+    }
+#if VITTIL_RECORD_SECTION
+    *start = (uint32_t)&_coredump_dram_start;
+    *len = (uint32_t)&_coredump_dram_end - (uint32_t)&_coredump_dram_start;
+#else
+    *start = (uint32_t)&vittil_record;
+    *len = sizeof(vittil_record);
+#endif
+}
 
 /* ---- the log ring ------------------------------------------------------ */
 
@@ -260,6 +276,50 @@ bool vittil_record_nodump_take(uint32_t *reason, uint32_t *a, uint32_t *b)
 
 /* ---- the panic-time fill ----------------------------------------------- */
 
+/* The fill and the wrap are the coredump's: compiled only when the stock
+ * writer is in the build. */
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+
+#include "esp_partition.h"
+
+/* The slot: the coredump partition's size (0: none) and whether it is
+ * blank, read once at startup, because the panic cannot ask the partition
+ * table. Every release starts its coredump with esp_core_dump_init(),
+ * called from another file than the one that defines it; the linker sends
+ * that call here (-Wl,--wrap=esp_core_dump_init), the stock runs first.
+ * Blank matters where ESP-IDF has no option to keep a stored dump
+ * (CONFIG_ESP_COREDUMP_FLASH_NO_OVERWRITE, from 5.3, which Kconfig selects):
+ * there the wrap below keeps it, so the first crash of a crash loop is the
+ * one the server gets. */
+static struct {
+    uint32_t size;
+    bool blank;
+} vittil_slot;
+
+extern void __real_esp_core_dump_init(void);
+
+void __wrap_esp_core_dump_init(void)
+{
+    __real_esp_core_dump_init();
+    const esp_partition_t *p =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    uint32_t first = 0;
+    vittil_slot.size = p ? p->size : 0;
+    vittil_slot.blank = p && esp_partition_read(p, 0, &first, sizeof(first)) == ESP_OK && first == UINT32_MAX;
+}
+
+uint32_t vittil_record_slot_size(void)
+{
+    return vittil_slot.size;
+}
+
+#if !CONFIG_ESP_COREDUMP_FLASH_NO_OVERWRITE
+void vittil_record_slot_erased(void)
+{
+    vittil_slot.blank = true;
+}
+#endif
+
 /* Bounded copy, always terminated; src NULL copies "". */
 static void copy_str(char *dst, size_t n, const char *src)
 {
@@ -290,13 +350,13 @@ static void vittil_fill_record(const panic_info_t *info)
     copy_str(r->reason, sizeof(r->reason), info->reason);
     copy_str(r->description, sizeof(r->description), info->description);
     /* abort() and assert(): IDF's handler clears the description and keeps
-     * the line in g_panic_abort_details, which the stock writer's
+     * the line (vittil_idf.h says where), which the stock writer's
      * ESP_PANIC_DETAILS note carried; the record carries it instead, read
      * only from internal RAM (on RISC-V the trap's mcause is the abort's
      * illegal instruction, so the line is what names it a stop) */
-    if (info->exception == PANIC_EXCEPTION_ABORT && !r->description[0] && g_panic_abort_details &&
-        esp_ptr_internal(g_panic_abort_details)) {
-        copy_str(r->description, sizeof(r->description), g_panic_abort_details);
+    const char *line = vittil_abort_line;
+    if (info->exception == VITTIL_EXC_ABORT && !r->description[0] && line && esp_ptr_internal(line)) {
+        copy_str(r->description, sizeof(r->description), line);
     }
     /* the task's name only once the scheduler has a current task, and only
      * from a handle inside internal RAM: the control block is read here
@@ -329,27 +389,70 @@ static void vittil_fill_record(const panic_info_t *info)
 #endif
 }
 
-/* The wrap. panic.c calls esp_core_dump_write(info); the linker sends that
- * call here, and __real_ is the stock entry. Only linked when the stock
- * writer is in the build. */
-#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
-extern void __real_esp_core_dump_write(panic_info_t *info);
-
-void __wrap_esp_core_dump_write(panic_info_t *info)
+/* What the wrap does before the stock entry: the reasons a dump is not
+ * written, then the record. False when nothing is to be written. */
+static bool dump_begin(const panic_info_t *info)
 {
-#if CONFIG_VITTIL_QEMU_ETH
-    vittil_qemu_eth_panic_quiesce();
-#endif
     /* the reason stands until the writer replaces it or the dump is there */
     vittil_record_nodump_set(VITTIL_NODUMP_WRITE_FAILED, 0, 0);
     if (!info) {
         esp_rom_printf("vittil: no panic info, nothing written\r\n");
-        return;
+        return false;
     }
+    if (!vittil_slot.size) {
+        esp_rom_printf("vittil: no coredump partition: nothing written\r\n");
+        vittil_record_nodump_set(VITTIL_NODUMP_NO_PARTITION, 0, 0);
+        return false;
+    }
+#if !CONFIG_ESP_COREDUMP_FLASH_NO_OVERWRITE
+    if (!vittil_slot.blank) {
+        esp_rom_printf("vittil: a dump is already stored: not overwritten\r\n");
+        return false;
+    }
+#endif
     vittil_fill_record(info);
     esp_rom_printf("vittil: record filled (task %s, %s, uptime %u ms, %u log lines)\r\n", vittil_record.rec.task,
                    vittil_record.rec.reason, (unsigned)vittil_record.rec.uptime_ms,
                    (unsigned)vittil_record.rec.ring_lines);
-    __real_esp_core_dump_write(info);
+    return true;
+}
+
+/* The wrap. The panic handler calls the dump's entry (vittil_idf.h names
+ * it); the linker sends that call here, and __real_ is the stock entry.
+ * From 4.2 the entry is handed the panic's panic_info_t; before it the raw
+ * frame alone, and the facts are the ones the SDK's panic entries noted.
+ * Only linked when the stock writer is in the build. */
+#if VITTIL_IDF_PANIC_INFO
+extern void vittil_idf_dump_entry_real(panic_info_t *info);
+
+void vittil_idf_dump_entry(panic_info_t *info)
+{
+    if (dump_begin(info)) {
+        vittil_idf_dump_entry_real(info);
+    }
+}
+#else
+extern void vittil_idf_dump_entry_real(XtExcFrame *frame);
+
+/* Before 4.2 the panic handler runs in RAM and does not turn the flash
+ * cache back on; the fill and the writer are in flash. This entry is in RAM
+ * and writes no dump when the cache is off. Nothing is lost by it: the
+ * cache is only off inside a flash operation, and there ESP-IDF's own flash
+ * layer stops the dump's first write with an abort
+ * (esp_intr_noniram_disable, called twice). The crash summary is written
+ * all the same. */
+void IRAM_ATTR vittil_idf_dump_entry(XtExcFrame *frame)
+{
+    static const DRAM_ATTR char off[] = "vittil: the flash cache is off: no dump written\r\n";
+    if (!spi_flash_cache_enabled()) {
+        esp_rom_printf(off);
+        return;
+    }
+    panic_info_t info;
+    vittil_panic_facts(&info, frame);
+    if (dump_begin(&info)) {
+        vittil_idf_dump_entry_real(frame);
+    }
 }
 #endif
+#endif /* CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH */

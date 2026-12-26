@@ -56,7 +56,7 @@ CONF_PROJECT_KEY = "project_key"
 CONF_COREDUMP_SIZE = "coredump_size"
 
 VITTIL_REPO = "https://github.com/vittil-io/vittil"
-VITTIL_REF = "v0.1.5"
+VITTIL_REF = "v0.2.0"
 # the coredump partition: 64 KB (ESP-IDF's default size for it); the SDK's writer fits the
 # dump to it, the crashed task's stack and registers never cut
 DEFAULT_COREDUMP_SIZE = 64 * 1024
@@ -67,8 +67,8 @@ VittilComponent = vittil_ns.class_("VittilComponent", cg.Component)
 
 def _project_key(value):
     value = cv.string_strict(value)
-    if not value.startswith("ecr_"):
-        raise cv.Invalid("project_key is the key from Settings in the Vittil app: it starts with ecr_")
+    if not value.startswith(("vtl_", "ecr_")):
+        raise cv.Invalid("project_key is the key from Settings in the Vittil app: it starts with vtl_ or ecr_")
     return value
 
 

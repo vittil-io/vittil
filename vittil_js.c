@@ -78,15 +78,3 @@ void vittil_js_round(void)
         done(status, arg);
     }
 }
-
-void vittil_js_wait(TickType_t ticks)
-{
-    TimeOut_t start;
-    vTaskSetTimeOutState(&start);
-    while (ulTaskNotifyTake(pdTRUE, ticks)) {
-        vittil_js_round();
-        if (xTaskCheckForTimeOut(&start, &ticks)) { /* the rest of the wait, so a record never moves the ping */
-            break;
-        }
-    }
-}

@@ -12,8 +12,9 @@
  * the round with its retries is vittil_ping.c's.
  * Every function checks what it is given, every buffer write is bounded with
  * its return checked, the two heap buffers are freed on every path. Without
- * CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH in the application's build only the
- * no-dump event is compiled.
+ * CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH in the application's build the dump's
+ * upload is not compiled, without CONFIG_VITTIL_SUMMARY the summary's; with
+ * neither, only the no-dump event.
  *
  * The crash summary (vittil_summary.c): when no dump is staged, a
  * summary the last crash kept in RTC or noinit memory is the report, sent
@@ -31,10 +32,11 @@
 #include "esp_err.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_app_desc.h"
 #include "esp_partition.h"
+#include "vittil_idf.h" /* first: it gives the coredump's options their names on every release */
+#if CONFIG_VITTIL_SUMMARY || CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
 #include "mbedtls/base64.h"
-#include "esp_private/panic_internal.h"
+#endif
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
 #include "esp_core_dump.h"
 #endif
@@ -71,27 +73,18 @@ static const char *nodump_name(uint32_t r)
     }
 }
 
-/* The reset reasons as the server keys them. */
+/* The reset reasons as the server keys them, by esp_reset_reason_t's value:
+ * every release has the first eleven, later ones added the rest at the end
+ * (vittil_idf.h), so one table names them on every release. */
+_Static_assert(ESP_RST_UNKNOWN == 0 && ESP_RST_PANIC == 4 && ESP_RST_SDIO == 10, "the reset reasons by value");
 static const char *reset_name(esp_reset_reason_t r)
 {
-    switch (r) {
-    case ESP_RST_POWERON:    return "POWERON";
-    case ESP_RST_EXT:        return "EXT";
-    case ESP_RST_SW:         return "SW";
-    case ESP_RST_PANIC:      return "PANIC";
-    case ESP_RST_INT_WDT:    return "INT_WDT";
-    case ESP_RST_TASK_WDT:   return "TASK_WDT";
-    case ESP_RST_WDT:        return "WDT";
-    case ESP_RST_DEEPSLEEP:  return "DEEPSLEEP";
-    case ESP_RST_BROWNOUT:   return "BROWNOUT";
-    case ESP_RST_SDIO:       return "SDIO";
-    case ESP_RST_USB:        return "USB";
-    case ESP_RST_JTAG:       return "JTAG";
-    case ESP_RST_EFUSE:      return "EFUSE";
-    case ESP_RST_PWR_GLITCH: return "PWR_GLITCH";
-    case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
-    default:                 return "UNKNOWN";
-    }
+    static const char *const names[] = {
+        "UNKNOWN", "POWERON", "EXT", "SW", "PANIC", "INT_WDT", "TASK_WDT", "WDT", "DEEPSLEEP", "BROWNOUT", "SDIO",
+        "USB", "JTAG", "EFUSE", "PWR_GLITCH", "CPU_LOCKUP",
+    };
+    _Static_assert(sizeof(names) / sizeof(names[0]) == VITTIL_RST_CPU_LOCKUP + 1, "one name per reset reason");
+    return (unsigned)r <= VITTIL_RST_CPU_LOCKUP ? names[(unsigned)r] : "UNKNOWN";
 }
 
 /* The resets a crash leaves behind; the others (power-on, the
@@ -99,7 +92,7 @@ static const char *reset_name(esp_reset_reason_t r)
 static bool is_crash_reset(esp_reset_reason_t r)
 {
     return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT ||
-           r == ESP_RST_BROWNOUT || r == ESP_RST_CPU_LOCKUP;
+           r == ESP_RST_BROWNOUT || (int)r == VITTIL_RST_CPU_LOCKUP;
 }
 
 /* The crash's time is now minus this boot's uptime, when the
@@ -194,6 +187,10 @@ static const char *device_id(const char *what)
     return id;
 }
 
+/* The streamed body, for the two reports that carry bytes: the dump and
+ * the summary. A build with neither sends the no-dump event alone. */
+#if CONFIG_VITTIL_SUMMARY || CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+
 /* An answer the same bytes would draw at every boot. */
 static bool refused(int status)
 {
@@ -259,6 +256,8 @@ static esp_err_t send_b64(const char *what, const body_t *j, const b64_src_t *sr
     return err != ESP_OK ? err : end;
 }
 
+#endif /* the streamed body */
+
 esp_err_t vittil_upload_init(void)
 {
     const esp_app_desc_t *d = esp_app_get_description();
@@ -280,6 +279,9 @@ esp_err_t vittil_upload_init(void)
         uint32_t first = UINT32_MAX;
         if (p && esp_partition_read(p, 0, &first, sizeof(first)) == ESP_OK && first != UINT32_MAX) {
             esp_err_t e = esp_core_dump_image_erase();
+            if (e == ESP_OK) {
+                vittil_record_slot_erased();
+            }
             ESP_LOGW(TAG, "coredump partition held no whole dump: erased (%s)", esp_err_to_name(e));
         }
     }
@@ -410,6 +412,7 @@ static esp_err_t no_dump_once(int *status)
     return vittil_post_small("/api/crashes", buf, "no-dump event", status);
 }
 
+#if CONFIG_VITTIL_SUMMARY
 /* The resets IDF's panic handler leaves (panic.c sets the hint by
  * the exception): after one of these the waiting summary is this boot's
  * crash. Any other boot finds an older one, kept because it was not
@@ -424,8 +427,8 @@ static bool is_panic_reset(esp_reset_reason_t r)
 static const char *summary_reset_name(const vittil_summary_t *s)
 {
     switch (s->exception) {
-    case PANIC_EXCEPTION_IWDT: return "INT_WDT";
-    case PANIC_EXCEPTION_TWDT: return "TASK_WDT";
+    case VITTIL_EXC_IWDT: return "INT_WDT";
+    case VITTIL_EXC_TWDT: return "TASK_WDT";
     default:                   return "PANIC";
     }
 }
@@ -491,6 +494,7 @@ static esp_err_t summary_once(int *status)
     b64_src_t src = { .mem = (const uint8_t *)sum, .size = sizeof(*sum), .chunk = 48, .b64 = b64, .b64cap = sizeof(b64) };
     return send_b64("crash summary", &j, &src, status);
 }
+#endif /* CONFIG_VITTIL_SUMMARY */
 
 /* The decision and the erase. A staged dump: the round, then its fate
  * by the answer. ESP_OK (a 2xx): erased, the server has it. 400 or 413:
@@ -511,6 +515,9 @@ void vittil_upload_round(void)
         if (err == ESP_OK) {
             esp_err_t e = esp_core_dump_image_erase();
             if (e == ESP_OK) {
+                vittil_record_slot_erased();
+            }
+            if (e == ESP_OK) {
                 ESP_LOGI(TAG, "coredump uploaded, erased from flash");
             } else {
                 /* sent again next boot under the same event id, one crash on the server */
@@ -520,6 +527,9 @@ void vittil_upload_round(void)
         }
         if (refused(status)) {
             esp_err_t e = esp_core_dump_image_erase();
+            if (e == ESP_OK) {
+                vittil_record_slot_erased();
+            }
             ESP_LOGE(TAG, "coredump refused (HTTP %d), erased so the next crash has the slot (%s)", status,
                      esp_err_to_name(e));
             /* falls through to the no-dump event: the crash is still reported */
@@ -530,6 +540,7 @@ void vittil_upload_round(void)
         }
     }
 #endif
+#if CONFIG_VITTIL_SUMMARY
     /* no dump, a summary waits. Cleared on a 2xx, and on a 400 or
      * 413 (the same bytes would draw the same answer at every boot); kept
      * otherwise for the next boot. When it is this boot's crash it is the
@@ -553,6 +564,7 @@ void vittil_upload_round(void)
             return; /* reported, or kept for the next boot */
         }
     }
+#endif
     if (is_crash_reset(vittil_upload.reset)) {
         esp_err_t err = vittil_round(no_dump_once, "no-dump event", &status);
         if (err == ESP_OK) {

@@ -21,13 +21,27 @@
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "vittil_idf.h"
+#if VITTIL_IDF_DEFAULT_NETIF
 #include "esp_netif.h"
+#else
+#include "lwip/netif.h"
+#include "lwip/dns.h"
+#endif
 #if CONFIG_VITTIL_TRANSPORT_APP
 #include "vittil.h"
 #else
 #include "esp_http_client.h"
-#if CONFIG_VITTIL_TLS_CERT_BUNDLE
+/* What an https server is verified against, as the client's config field:
+ * ESP-IDF's root certificate bundle where the release's client takes it,
+ * the SDK's own root before that. Not defined when the bundle is turned
+ * off: the build then sends to an http URL only. */
+#if !VITTIL_IDF_CRT_BUNDLE_ATTACH
+#include "vittil_roots.h"
+#define VITTIL_TLS_VERIFY .cert_pem = vittil_roots_pem,
+#elif CONFIG_VITTIL_TLS_CERT_BUNDLE
 #include "esp_crt_bundle.h"
+#define VITTIL_TLS_VERIFY .crt_bundle_attach = esp_crt_bundle_attach,
 #endif
 #endif
 
@@ -191,13 +205,11 @@ static esp_err_t client_for(const char *path, esp_http_client_handle_t *out)
         .url = url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = 15000,
-#if CONFIG_VITTIL_TLS_CERT_BUNDLE
-        /* https: verify the server against ESP-IDF's root certificate bundle.
-         * Ignored for an http URL. */
-        .crt_bundle_attach = esp_crt_bundle_attach,
+#ifdef VITTIL_TLS_VERIFY
+        VITTIL_TLS_VERIFY /* https: the server verified. Ignored for an http URL. */
 #endif
     };
-#if !CONFIG_VITTIL_TLS_CERT_BUNDLE
+#ifndef VITTIL_TLS_VERIFY
     if (strncmp(url, "https:", 6) == 0) {
         ESP_LOGE(TAG, "https server URL needs CONFIG_VITTIL_TLS_CERT_BUNDLE=y");
         return ESP_ERR_INVALID_ARG;
@@ -263,7 +275,7 @@ static int finish_request(void *handle, const char *what)
     char resp[128] = "";
     if (esp_http_client_fetch_headers(c) >= 0) {
         status = esp_http_client_get_status_code(c);
-        int n = esp_http_client_read_response(c, resp, sizeof(resp) - 1);
+        int n = esp_http_client_read(c, resp, sizeof(resp) - 1);
         if (n < 0) {
             n = 0;
         }
@@ -406,6 +418,25 @@ esp_err_t vittil_post_small(const char *path, const char *body, const char *what
  * Plain reads, safe before esp_netif_init(); the one function that says
  * "no network", returning at once. post_small
  * checks it itself; who waits, and for how long, is the caller's loop. */
+
+/* True when the server URL's host is a name, not an IPv4 or [IPv6] literal. */
+static bool host_is_name(void)
+{
+    const char *h = strstr(CONFIG_VITTIL_SERVER_URL, "://");
+    h = h ? h + 3 : CONFIG_VITTIL_SERVER_URL;
+    if (*h == '[') {
+        return false;
+    }
+    for (; *h != '\0' && *h != ':' && *h != '/'; h++) {
+        if ((*h >= 'a' && *h <= 'z') || (*h >= 'A' && *h <= 'Z')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if VITTIL_IDF_DEFAULT_NETIF
+
 static bool has_address(esp_netif_t *netif)
 {
     esp_netif_ip_info_t ip4;
@@ -421,22 +452,6 @@ static bool has_address(esp_netif_t *netif)
         }
     }
 #endif
-    return false;
-}
-
-/* True when the server URL's host is a name, not an IPv4 or [IPv6] literal. */
-static bool host_is_name(void)
-{
-    const char *h = strstr(CONFIG_VITTIL_SERVER_URL, "://");
-    h = h ? h + 3 : CONFIG_VITTIL_SERVER_URL;
-    if (*h == '[') {
-        return false;
-    }
-    for (; *h != '\0' && *h != ':' && *h != '/'; h++) {
-        if ((*h >= 'a' && *h <= 'z') || (*h >= 'A' && *h <= 'Z')) {
-            return true;
-        }
-    }
     return false;
 }
 
@@ -461,3 +476,38 @@ bool vittil_net_ready(void)
     }
     return !host_is_name() || has_dns(netif);
 }
+
+#else /* before ESP-IDF 5.1: no default esp_netif to ask */
+
+/* The same three questions, asked of lwIP: its default interface (the one
+ * a connection leaves by, whoever brought it up: Wi-Fi, Ethernet or the
+ * application's own PPP), its addresses and the resolver's first server.
+ * lwIP's own statics, read without its lock as the checks above read
+ * esp_netif's: netif_default is NULL until the stack is initialised and an
+ * interface is the default. */
+static bool has_address(const struct netif *netif)
+{
+    if (!ip4_addr_isany_val(*netif_ip4_addr(netif))) {
+        return true;
+    }
+#if LWIP_IPV6
+    for (int i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
+        if (ip6_addr_isvalid(netif_ip6_addr_state(netif, i)) && !ip6_addr_isany(netif_ip6_addr(netif, i)) &&
+            !ip6_addr_islinklocal(netif_ip6_addr(netif, i))) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+bool vittil_net_ready(void)
+{
+    const struct netif *netif = netif_default;
+    if (netif == NULL || !netif_is_up(netif) || !netif_is_link_up(netif) || !has_address(netif)) {
+        return false;
+    }
+    return !host_is_name() || !ip_addr_isany(dns_getserver(0));
+}
+
+#endif

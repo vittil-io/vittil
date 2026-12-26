@@ -6,6 +6,7 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "sdkconfig.h"
+#include "vittil_idf.h" /* a release's own names for the coredump's options */
 
 /* Fixed values, not settings: the retry's first delay and count, the
  * upload's chunk (a multiple of 3, so each chunk's base64 is whole), the
@@ -110,14 +111,15 @@ esp_err_t vittil_round(esp_err_t (*once)(int *status), const char *what, int *st
 /* One scheduled ping, {"device_id","fw_version","build_id","instrumentation"} to
  * /api/ping through the round. */
 void vittil_ping_round(void);
+/* The seconds between pings now (vittil_set_ping_interval in vittil.h). */
+uint32_t vittil_ping_interval_s(void);
 
 #if CONFIG_VITTIL_JS_CRASH
 /* The JavaScript record (vittil_js.c); called from the SDK's task only.
  * round sends the record waiting in the slot, if any, through vittil_round
- * and calls its `done`; wait is vTaskDelay(ticks) that runs a round whenever
- * vittil_js_send wakes it, then waits out the rest. */
+ * and calls its `done`; vittil_js_send wakes the task from its wait between
+ * two pings for it. */
 void vittil_js_round(void);
-void vittil_js_wait(TickType_t ticks);
 /* The runtime's values for the ping (vittil_js_instrumentation): the bytes
  * written at dst, at most n; 0 when no runtime gave any. */
 size_t vittil_js_stats(char *dst, size_t n);
@@ -207,10 +209,22 @@ bool vittil_record_nodump_take(uint32_t *reason, uint32_t *a, uint32_t *b);
 void vittil_writer_boot_check(void);
 #endif
 
+/* The record's address and length, as the dump stores it. */
+void vittil_record_range(uint32_t *start, uint32_t *len);
+
+/* The coredump partition's size as read at startup, 0 when the table has
+ * none. A plain read, safe inside the panic. */
+uint32_t vittil_record_slot_size(void);
+/* After the upload erased the stored dump: the next crash may write. Where
+ * ESP-IDF keeps a stored dump itself it also notes its own erase. */
+#if CONFIG_ESP_COREDUMP_FLASH_NO_OVERWRITE
+#define vittil_record_slot_erased() ((void)0)
+#else
+void vittil_record_slot_erased(void);
+#endif
+
 #if CONFIG_VITTIL_QEMU_ETH
 /* The emulator transport (vittil_qemu_eth.c): QEMU's OpenCores Ethernet with
  * DHCP; returns once the guest has an address or after 30 s. */
 esp_err_t vittil_qemu_eth_start(void);
-/* Quiet the emulated MAC before the panic reset (QEMU does not reset it). */
-void vittil_qemu_eth_panic_quiesce(void);
 #endif

@@ -3,19 +3,20 @@
  *
  * Vittil's own writer, list-driven, kept short: fewer lines in the panic
  * handler are fewer places to crash. The stock panic path
- * reaches its ELF writer through the global symbol esp_core_dump_store()
- * (IDF 5.x) or esp_core_dump_write_elf() (IDF 6.0 on); vittil links with
- * -Wl,--wrap on the one its IDF has (CMakeLists.txt), so that call lands in
- * __wrap_esp_core_dump_store() below or in its alias
- * __wrap_esp_core_dump_write_elf(). The image is the same on both but its
- * flash header: core_dump_header_t is six words on 5.x and three on 6.0
- * (data_len, version, chip_rev), and the version and the checksum come from
- * the stock (esp_core_dump_elf_version(), the checksum layer), so the
- * header below sets only the three words both have. The flash layer (write_init, prepare,
- * start, data, end), the checksum and the Xtensa port (task snapshots, the
- * register dump, the extra info) stay stock and are called through
- * espcoredump's private headers. Read against ESP-IDF v5.5.5
- * components/espcoredump/src/core_dump_elf.c (the ELF the reader expects).
+ * reaches its ELF writer through a global symbol: esp_core_dump_write_elf()
+ * up to IDF 5.0, which hands it the flash layer as four function pointers;
+ * esp_core_dump_store() on 5.1 to 5.x; esp_core_dump_write_elf() again from
+ * 6.0. vittil links with -Wl,--wrap on the one its IDF has (CMakeLists.txt,
+ * component.mk), so that call lands in the wrap at the end of this file.
+ * The image is the same on all of them but its flash header, which is the
+ * release's own core_dump_header_t (five words before 5.2, six with the
+ * chip revision from 5.2, three from 6.0), and the version and the checksum
+ * come from the stock (esp_core_dump_elf_version(), the checksum layer).
+ * The flash layer (init, prepare, start, data, end), the checksum and the
+ * port (task snapshots, the register dump, the extra info) stay stock;
+ * what a release names differently is in vittil_idf.h. Read against
+ * ESP-IDF v5.5.5 and v4.4.8 components/espcoredump/src/core_dump_elf.c (the
+ * ELF the reader expects).
  *
  * The shape: one census of the tasks and the memory regions into a static
  * table, the ladder applied to the table one region at a time until the
@@ -31,7 +32,8 @@
  * the reason and the description.
  *
  * The variables: .data and .bss (CONFIG_ESP_COREDUMP_CAPTURE_DRAM, which
- * Kconfig turns on with this writer) are written as pieces around what the
+ * Kconfig turns on with this writer; from the linker's own bounds on a
+ * release before the option, 5.3) are written as pieces around what the
  * dump already holds or what no reader wants: every task's control block,
  * its stack buffer (a static task's stack sits in .bss; its live part is
  * the task's own slice), the interrupted stack, this file's own table, and
@@ -66,7 +68,13 @@
 #include "sdkconfig.h"
 
 /* Everything below needs espcoredump's private headers, which are on the
- * include path only when the writer is on (CMakeLists.txt). */
+ * include path only when the writer is on (CMakeLists.txt, component.mk);
+ * vittil_idf.h takes them in, and what a release names differently. */
+#if CONFIG_VITTIL_WRITER
+#define VITTIL_IDF_DUMP_SIDE
+#define VITTIL_IDF_PANIC_SIDE /* the panic's facts, where the writer's wrap is handed the frame alone */
+#endif
+#include "vittil_idf.h"
 /* !DATA_FORMAT_BIN rather than DATA_FORMAT_ELF: IDF 6.0 writes ELF only and has no such option */
 #if CONFIG_VITTIL_WRITER && CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && !CONFIG_ESP_COREDUMP_DATA_FORMAT_BIN
 
@@ -75,20 +83,17 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_partition.h"
-#include "esp_app_desc.h"
-#include "esp_private/startup_internal.h"
-#include "hal/efuse_hal.h"
-#include "core_dump_checksum.h"
-#include "esp_core_dump_port.h"
-#include "esp_core_dump_common.h"
 #include "vittil_priv.h"
 
-#define ELF_CLASS ELFCLASS32
-#include "elf.h"
-
-/* Kconfig selects it with the writer; the census below relies on it. */
-#if !CONFIG_ESP_COREDUMP_CAPTURE_DRAM
-#error "vittil's writer needs CONFIG_ESP_COREDUMP_CAPTURE_DRAM"
+/* .data and .bss: two of the stock's own regions with
+ * CONFIG_ESP_COREDUMP_CAPTURE_DRAM, which Kconfig selects with the writer.
+ * A release that has no such option names neither, and the census takes the
+ * two from the linker's bounds. */
+#if CONFIG_ESP_COREDUMP_CAPTURE_DRAM
+#define FIT_OWN_VARS 0
+#else
+#define FIT_OWN_VARS 2
+extern int _data_start, _data_end, _bss_start, _bss_end;
 #endif
 
 static const char TAG[] = "vittil";
@@ -121,7 +126,7 @@ enum { FIT_CUT_DROPPED = 0, FIT_CUT_TAIL = 3, FIT_CUT_HEAD = 5 };
  * holds: the smallest go, their bytes written twice. */
 #define FIT_HOLES           16
 #define FIT_HOLE_MIN        (2 * sizeof(elf_phdr))
-#define FIT_MEM_MAX         (COREDUMP_MEMORY_MAX + FIT_HOLES + 1)   /* the regions, a piece per hole, the record */
+#define FIT_MEM_MAX         (COREDUMP_MEMORY_MAX + FIT_OWN_VARS + FIT_HOLES + 1) /* the regions, a piece per hole, the record */
 #define FIT_STACK_MAX       65536u          /* a stack buffer below its slice, at most */
 #define FIT_SECTOR          4096u           /* the flash layer's erase unit, SPI_FLASH_SEC_SIZE */
 
@@ -183,7 +188,6 @@ typedef struct {
  * the census with its plan, the sizes of the plan, the write. */
 static struct {
     uint32_t budget;                /* coredump partition bytes in whole sectors */
-    bool     part;                  /* a coredump partition exists */
     /* the census */
     fit_task_t task[CONFIG_ESP_COREDUMP_MAX_TASKS_NUM + 1]; /* [0] the crashed task */
     int        n_task;
@@ -204,25 +208,18 @@ static struct {
     uint32_t   notes_n_wanted, notes_wanted; /* the census, nothing cut */
     uint32_t   wanted, stored;      /* the image, uncut and as planned */
     /* the write */
-    core_dump_write_data_t wr;
     uint32_t   off;                 /* the next segment's file offset */
     esp_err_t  err;
 } vittil_writer;
 
-extern int _coredump_dram_start;
-extern int _coredump_dram_end;
-
 /* ------------------------------------------------------------------ boot */
 
-ESP_SYSTEM_INIT_FN(vittil_writer_init, SECONDARY, BIT(0), 131)
+/* The budget: the partition (vittil_record.c reads it at startup) in whole
+ * sectors, because the flash layer erases the image's sectors and asserts
+ * they lie inside the partition, so a partition of 6K takes a 4K image. */
+static uint32_t fit_budget(void)
 {
-    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                                        ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
-    /* whole sectors: the flash layer erases the image's sectors and asserts
-     * they lie inside the partition, so a partition of 6K takes a 4K image */
-    vittil_writer.part = (p != NULL);
-    vittil_writer.budget = p ? (p->size & ~(FIT_SECTOR - 1)) : 0;
-    return ESP_OK;
+    return vittil_record_slot_size() & ~(FIT_SECTOR - 1);
 }
 
 /* The image the flash layer writes for an ELF of elf_len bytes: the flash
@@ -230,7 +227,7 @@ ESP_SYSTEM_INIT_FN(vittil_writer_init, SECONDARY, BIT(0), 131)
  * (esp_core_dump_flash_write_prepare). */
 static uint32_t fit_image_size(uint32_t elf_len)
 {
-    uint32_t tot = sizeof(core_dump_header_t) + elf_len;
+    uint32_t tot = sizeof(vittil_idf_dump_hdr_t) + elf_len;
     uint32_t mod = tot % COREDUMP_CACHE_SIZE;
     if (mod) {
         tot += COREDUMP_CACHE_SIZE - mod;
@@ -242,22 +239,24 @@ static uint32_t fit_image_size(uint32_t elf_len)
  * yardstick, an estimate (the stack is the one part only the panic knows). */
 static uint32_t fit_floor_min(void)
 {
+    uint32_t rec = 0, rec_len = 0;
+    vittil_record_range(&rec, &rec_len);
     uint32_t elf = sizeof(elfhdr) + 5 * sizeof(elf_phdr) + FIT_REGS_NOTE_BYTES + FIT_INFO_NOTES_MAX
-                   + esp_core_dump_get_tcb_len()
-                   + ALIGN4((uint32_t)&_coredump_dram_end - (uint32_t)&_coredump_dram_start);
+                   + esp_core_dump_get_tcb_len() + ALIGN4(rec_len);
     return fit_image_size(elf);
 }
 
 void vittil_writer_boot_check(void)
 {
-    if (!vittil_writer.part) {
+    uint32_t budget = fit_budget();
+    if (!vittil_record_slot_size()) {
         return; /* vittil_start's line says it: no coredump partition, and what a crash sends instead */
     }
     uint32_t floor = fit_floor_min();
-    if (vittil_writer.budget < floor) {
+    if (budget < floor) {
         ESP_LOGW(TAG, "coredump partition %u bytes, a dump needs at least %u before the crashed task's stack "
                  "(%u missing): a crash will be reported without a dump",
-                 (unsigned)vittil_writer.budget, (unsigned)floor, (unsigned)(floor - vittil_writer.budget));
+                 (unsigned)budget, (unsigned)floor, (unsigned)(floor - budget));
     }
 }
 
@@ -304,10 +303,13 @@ static void mem_add(uint8_t kind, uint32_t addr, uint32_t len, bool record)
 }
 
 /* The kind of a stock user RAM region: .data and .bss (both halves on the
- * ESP32-P4 revisions that split them), or a COREDUMP_*_ATTR range. */
+ * ESP32-P4 revisions that split them), or a COREDUMP_*_ATTR range. Without
+ * the stock's .data and .bss the COREDUMP_DRAM_ATTR range is a region of
+ * its own, and it is the record's row: 0, not taken twice. */
 static uint8_t mem_kind(coredump_region_t r)
 {
     switch (r) {
+#if CONFIG_ESP_COREDUMP_CAPTURE_DRAM
     case COREDUMP_MEMORY_DRAM_BSS:
 #if CONFIG_IDF_TARGET_ESP32P4
     case COREDUMP_MEMORY_DRAM_BSS_HIGH:
@@ -318,6 +320,10 @@ static uint8_t mem_kind(coredump_region_t r)
     case COREDUMP_MEMORY_DRAM_DATA_HIGH:
 #endif
         return FIT_DATA;
+#else
+    case COREDUMP_MEMORY_DRAM:
+        return 0;
+#endif
     default:
         return FIT_TAGGED;
     }
@@ -365,7 +371,7 @@ static void fit_holes(void)
         const fit_task_t *t = &w->task[i];
         uint32_t lo = t->stk_addr, hi = t->stk_addr + t->stk_len;
         if (!(i == 0 && w->crashed && w->isr.len > 0)) {
-            uint32_t start = (uint32_t)pxTaskGetStackStart((TaskHandle_t)t->tcb);
+            uint32_t start = (uint32_t)xTaskGetStackStart((TaskHandle_t)t->tcb);
             if (start < lo && lo - start <= FIT_STACK_MAX) {
                 lo = start;
             }
@@ -376,8 +382,10 @@ static void fit_holes(void)
     if (w->isr.len > 0) {
         hole_add(w->isr.addr, w->isr.addr + w->isr.len);
     }
+    uint32_t rec = 0, rec_len = 0;
+    vittil_record_range(&rec, &rec_len);
     hole_add((uint32_t)&vittil_writer, (uint32_t)&vittil_writer + sizeof(vittil_writer));
-    hole_add((uint32_t)&_coredump_dram_start, (uint32_t)&_coredump_dram_end);
+    hole_add(rec, rec + rec_len);
     for (int i = 1; i < w->n_hole; i++) {
         for (int j = i; j > 0 && w->hole[j].lo < w->hole[j - 1].lo; j--) {
             typeof(w->hole[0]) x = w->hole[j];
@@ -387,13 +395,12 @@ static void fit_holes(void)
     }
 }
 
-/* A stock region into the table: .data and .bss as the pieces the holes
- * leave, any other region whole. A piece after a hole is written only when
- * it is worth its program header. */
-static void mem_region(coredump_region_t r, uint32_t start, uint32_t len)
+/* A region into the table: .data and .bss as the pieces the holes leave,
+ * any other region whole. A piece after a hole is written only when it is
+ * worth its program header. */
+static void mem_region(uint8_t kind, uint32_t start, uint32_t len)
 {
     typeof(vittil_writer) *w = &vittil_writer;
-    uint8_t kind = mem_kind(r);
     uint32_t at = start, end = start + len;
 
     if (kind == FIT_DATA || kind == FIT_BSS) {
@@ -423,7 +430,6 @@ static void fit_census(void)
     typeof(vittil_writer) *w = &vittil_writer;
     core_dump_task_header_t h = { 0 };
     core_dump_mem_seg_header_t isr = { 0 };
-    TaskIterator_t it;
     void *regs = NULL;
     const int slots = (int)(sizeof(w->task) / sizeof(w->task[0]));
 
@@ -445,10 +451,8 @@ static void fit_census(void)
             mem_set(&w->isr, FIT_ISR_STACK, isr.start, isr.size, false);
         }
     }
-    esp_core_dump_task_iterator_init(&it);
-    while (esp_core_dump_task_iterator_next(&it) != -1) {
-        void *t = it.pxTaskHandle;
-        if (!t || t == cur) {
+    for (void *t = NULL; (t = vittil_idf_task_next(t)) != NULL;) {
+        if (t == cur) {
             continue;
         }
         if (w->n_task >= slots) {
@@ -463,12 +467,17 @@ static void fit_census(void)
     for (coredump_region_t r = COREDUMP_MEMORY_START; r < COREDUMP_MEMORY_MAX; r++) {
         uint32_t start = 0;
         int len = esp_core_dump_get_user_ram_info(r, &start);
-        if (len > 0) {
-            mem_region(r, start, (uint32_t)len);
+        if (len > 0 && mem_kind(r)) {
+            mem_region(mem_kind(r), start, (uint32_t)len);
         }
     }
-    uint32_t rec = (uint32_t)&_coredump_dram_start;
-    mem_add(FIT_TAGGED, rec, (uint32_t)&_coredump_dram_end - rec, true);
+#if FIT_OWN_VARS
+    mem_region(FIT_BSS, (uint32_t)&_bss_start, (uint32_t)&_bss_end - (uint32_t)&_bss_start);
+    mem_region(FIT_DATA, (uint32_t)&_data_start, (uint32_t)&_data_end - (uint32_t)&_data_start);
+#endif
+    uint32_t rec = 0, rec_len = 0;
+    vittil_record_range(&rec, &rec_len);
+    mem_add(FIT_TAGGED, rec, rec_len, true);
     w->regs_len = 0;
     if (w->n_task > 0) {
         task_hdr(&w->task[0], &h);
@@ -644,7 +653,7 @@ static void wr(const void *data, uint32_t len)
     if (vittil_writer.err != ESP_OK || len == 0) {
         return;
     }
-    vittil_writer.err = esp_core_dump_write_data(&vittil_writer.wr, (void *)data, len);
+    vittil_writer.err = vittil_idf_flash_data(data, len);
     if (vittil_writer.err != ESP_OK) {
         ESP_COREDUMP_LOGE("vittil: flash write failed (%d)", vittil_writer.err);
     }
@@ -657,14 +666,20 @@ static void pad(uint32_t len)
     wr(zero, ALIGN4(len) - len);
 }
 
-/* A note's header and name; the body follows. */
+/* A note's header and name; the body follows. The name goes out with its
+ * padding as one write: every write is whole words, which the flash layer
+ * of a release before 4.1 needs. */
 static void note_head(const char *name, uint32_t type, uint32_t desc_len)
 {
+    char padded[sizeof(NOTE_INFO_NAME) + 3] = { 0 }; /* the longest name */
     uint32_t n = strlen(name) + 1;
     elf_note h = { .n_namesz = n, .n_descsz = desc_len, .n_type = type };
+    if (n > sizeof(NOTE_INFO_NAME)) {
+        n = sizeof(NOTE_INFO_NAME);
+    }
+    memcpy(padded, name, n);
     wr(&h, sizeof(h));
-    wr(name, n);
-    pad(n);
+    wr(padded, ALIGN4(n));
 }
 
 static void note_write(const char *name, uint32_t type, const void *desc, uint32_t desc_len)
@@ -758,7 +773,7 @@ static void info_notes(void)
     elf_version_info_t info = { 0 };
     void *extra = NULL;
     info.version = esp_core_dump_elf_version();
-    strlcpy((char *)info.app_elf_sha256, esp_app_get_elf_sha256_str(), sizeof(info.app_elf_sha256));
+    esp_app_get_elf_sha256((char *)info.app_elf_sha256, sizeof(info.app_elf_sha256));
     note_write(NOTE_INFO_NAME, NOTE_INFO_TYPE, &info, sizeof(info));
     uint32_t len = esp_core_dump_get_extra_info(&extra);
     if (same_len("extra info", len, vittil_writer.extra_len, extra)) {
@@ -839,23 +854,19 @@ static void elf_header_write(void)
     wr(&e, sizeof(e));
 }
 
-/* The stock panic path's call, through the linker's wrap. */
-esp_err_t __wrap_esp_core_dump_store(void)
+/* The dump: the census, the plan, the write. */
+static esp_err_t fit_store(void)
 {
     typeof(vittil_writer) *w = &vittil_writer;
-    core_dump_header_t hdr = { 0 };
+    vittil_idf_dump_hdr_t hdr;
     uint32_t tot;
 
-    if (!w->part) {
-        ESP_COREDUMP_LOGE("no coredump partition: nothing written");
-        vittil_record_nodump_set(VITTIL_NODUMP_NO_PARTITION, 0, 0);
-        return ESP_ERR_NOT_FOUND;
-    }
-    esp_err_t err = esp_core_dump_write_init();
+    esp_err_t err = vittil_idf_flash_init();
     if (err != ESP_OK) {
         ESP_COREDUMP_LOGE("vittil: flash init failed (%d)", err);
         return ESP_FAIL;
     }
+    w->budget = fit_budget();
     fit_census();
     if (!fit_plan()) {
         return ESP_ERR_NO_MEM;
@@ -864,10 +875,9 @@ esp_err_t __wrap_esp_core_dump_store(void)
                       (unsigned)w->budget, (unsigned)w->wanted, (unsigned)w->stored, (unsigned)w->n_rows,
                       (unsigned)w->notes_n, (unsigned)w->notes_n_wanted);
 
-    memset(&w->wr, 0, sizeof(w->wr));
     w->err = ESP_OK;
     tot = sizeof(hdr) + w->elf_len;             /* prepare adds the padding and the checksum */
-    err = esp_core_dump_write_prepare(&w->wr, &tot);
+    err = vittil_idf_flash_prepare(&tot);
     if (err != ESP_OK) {
         ESP_COREDUMP_LOGE("vittil: flash prepare failed (%d)", err);
         return err;
@@ -876,14 +886,12 @@ esp_err_t __wrap_esp_core_dump_store(void)
         ESP_COREDUMP_LOGE("image %u bytes, planned %u: nothing written", (unsigned)tot, (unsigned)w->stored);
         return ESP_FAIL;
     }
-    err = esp_core_dump_write_start(&w->wr);
+    err = vittil_idf_flash_start();
     if (err != ESP_OK) {
         ESP_COREDUMP_LOGE("vittil: flash start failed (%d)", err);
         return err;
     }
-    hdr.data_len = tot;
-    hdr.version = esp_core_dump_elf_version();
-    hdr.chip_rev = efuse_hal_chip_revision();
+    vittil_idf_dump_header(&hdr, tot);
     w->off = sizeof(elfhdr) + w->n_seg * sizeof(elf_phdr);
     wr(&hdr, sizeof(hdr));
     elf_header_write();
@@ -892,14 +900,43 @@ esp_err_t __wrap_esp_core_dump_store(void)
     if (w->err != ESP_OK) {
         return w->err;
     }
-    err = esp_core_dump_write_end(&w->wr);
+    err = vittil_idf_flash_end();
     if (err != ESP_OK) {
         ESP_COREDUMP_LOGE("vittil: flash end failed (%d)", err);
     }
     return err;
 }
 
-/* IDF 6.0 on: the stock calls the writer by its own name (CMakeLists.txt). */
-esp_err_t __wrap_esp_core_dump_write_elf(void) __attribute__((alias("__wrap_esp_core_dump_store")));
+/* The stock panic path's call, through the linker's wrap (the head of this
+ * file says which name a release has). */
+#if VITTIL_IDF_DUMP_OWN_PORT
+/* 3.3 and 4.0: the stock's one writer, handed the frame and the flash
+ * layer. The port (vittil_port.c) is told the crash first. */
+void __wrap_esp_core_dump_write(void *frame, core_dump_write_config_t *cfg)
+{
+    panic_info_t info;
+    vittil_panic_facts(&info, frame);
+    if (!vittil_idf_flash_take(cfg) || !vittil_port_init(frame, info.pseudo_excause)) {
+        ESP_COREDUMP_LOGE("vittil: no flash layer or no frame handed over: nothing written");
+        return;
+    }
+    esp_err_t err = fit_store();
+    if (err != ESP_OK) {
+        ESP_COREDUMP_LOGE("vittil: core dump write failed (%d)", err);
+    }
+}
+#elif VITTIL_IDF_DUMP_CFG
+esp_err_t __wrap_esp_core_dump_write_elf(core_dump_write_config_t *cfg)
+{
+    if (!vittil_idf_flash_take(cfg)) {
+        ESP_COREDUMP_LOGE("vittil: no flash layer handed over: nothing written");
+        return ESP_ERR_INVALID_ARG;
+    }
+    return fit_store();
+}
+#else
+esp_err_t __wrap_esp_core_dump_store(void) __attribute__((alias("fit_store")));
+esp_err_t __wrap_esp_core_dump_write_elf(void) __attribute__((alias("fit_store")));
+#endif
 
 #endif /* CONFIG_VITTIL_WRITER && ..._ENABLE_TO_FLASH && !..._DATA_FORMAT_BIN */

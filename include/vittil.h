@@ -22,8 +22,8 @@ extern "C" {
  * on the server's yes (kept in flash for the next boot otherwise); a crash
  * reset that left no dump is reported as such; any other boot sends
  * nothing. Then it pings the server every CONFIG_VITTIL_PING_INTERVAL_S
- * seconds (1800 by default, the dashboard shows the device Offline after a
- * day of silence). The task's stack is reserved at boot; the upload borrows
+ * seconds (1800 by default, vittil_set_ping_interval changes it; the
+ * dashboard shows the device Offline after a day of silence). The task's stack is reserved at boot; the upload borrows
  * about 7 KB from the heap for its duration
  * and nothing else allocates. Call it once, from app_main, before or after
  * the network is up: the task waits for the network itself and never
@@ -77,6 +77,15 @@ esp_err_t vittil_set_transport(const vittil_transport_t *t);
  * one log line naming the length, never the key; nothing changed);
  * ESP_ERR_INVALID_STATE after vittil_start(). */
 esp_err_t vittil_set_key(const char *key);
+
+/* The seconds between pings at run time, in place of
+ * CONFIG_VITTIL_PING_INTERVAL_S: for an application whose links differ in
+ * cost, a longer interval on a metered one. Before or after vittil_start(),
+ * from any task. The next ping is one interval after the last: a shorter
+ * interval that is already over sends it at once, a longer one moves it
+ * out. ESP_ERR_INVALID_ARG outside 60 to 86400 (one log line, nothing
+ * changed); ESP_ERR_NOT_SUPPORTED with CONFIG_VITTIL_PING off. */
+esp_err_t vittil_set_ping_interval(uint32_t seconds);
 
 /* The firmware version at run time, for an application whose version is
  * not the app descriptor's (PROJECT_VER). Before vittil_start(); copied,

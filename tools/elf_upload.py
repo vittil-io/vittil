@@ -1,11 +1,11 @@
 """Uploads the build's ELF to Vittil, so the crashes of this build are decoded.
 
-Run by the build after the link (CMakeLists.txt), with the ELF, the build's
-sdkconfig.json and a stamp file:
+Run by the build after the link (CMakeLists.txt, and Makefile.projbuild in a
+GNU make build), with the ELF, the build's settings and a stamp file:
 
-    python elf_upload.py <app.elf> <config/sdkconfig.json> <stamp>
+    python elf_upload.py <app.elf> <config/sdkconfig.json or sdkconfig> <stamp>
 
-The project key and the server come from sdkconfig.json; the key is never
+The project key and the server come from the settings; the key is never
 printed. On success it prints one line and writes the stamp. Anything else (no
 network, the server down, a refused key) prints nothing and removes the stamp,
 so the next build tries again; it never fails the build.
@@ -17,17 +17,36 @@ import json
 import os
 import ssl
 import sys
+
+if sys.version_info[0] < 3:  # the build of an old ESP-IDF may run on Python 2
+    print("vittil: the ELF upload needs Python 3; the ELF was not uploaded")
+    sys.exit(0)
 import urllib.request
 
 TIMEOUT_S = 10
 
 
+def settings(path):
+    """The build's settings without the CONFIG_ prefix: a CMake build's
+    sdkconfig.json, or sdkconfig itself where the build has no JSON (GNU make)."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if path.endswith(".json"):
+        return json.loads(text)
+    config = {}
+    for line in text.splitlines():
+        name, eq, value = line.partition("=")
+        if eq and name.startswith("CONFIG_"):
+            config[name[len("CONFIG_"):]] = value.strip().strip('"')
+    return config
+
+
 def upload(elf_path, config_path, stamp_path):
-    with open(config_path, encoding="utf-8") as f:
-        config = json.load(f)
+    config = settings(config_path)
     key = config.get("VITTIL_PROJECT_KEY") or ""
     server = (config.get("VITTIL_SERVER_URL") or "").rstrip("/")
-    if not key or not server.startswith(("https://", "http://")):
+    # a Vittil key; anything else (empty, an environment default the config tool left unread) is no key
+    if not key.startswith(("vtl_", "ecr_")) or not server.startswith(("https://", "http://")):
         return False
     with open(elf_path, "rb") as f:
         elf = f.read()

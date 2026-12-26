@@ -1,9 +1,11 @@
 /*
  * vittil.c: the one public call, vittil_start(), and the SDK's task. One
  * task, created at start, never exits; its stack is a .bss array reserved
- * at boot, so a ping can never fail later for lack of memory. The task
- * sends the boot's report (vittil_upload.c; the upload borrows its two chunk
- * buffers from the heap for its duration), then pings on the interval.
+ * at boot (taken from the heap once, at start, in a build whose FreeRTOS
+ * has no static tasks), so a ping can never fail later for lack of memory.
+ * The task sends the boot's report (vittil_upload.c; the upload borrows its
+ * two chunk buffers from the heap for its duration), then pings on the
+ * interval, which the application may change (vittil_set_ping_interval).
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -31,10 +33,46 @@ static const char *TAG = "vittil";
 /* The file's state, one struct: the task's stack and control block in .bss,
  * and whether vittil_start has run. */
 static struct {
+#if configSUPPORT_STATIC_ALLOCATION
     StackType_t stack[VITTIL_TASK_STACK / sizeof(StackType_t)];
     StaticTask_t tcb;
+#endif
     bool started;
+    TaskHandle_t task; /* the task, once created: woken when the interval changes */
 } vittil_sdk;
+
+/* Seconds between pings: the build's, until vittil_set_ping_interval. Not in
+ * the struct above, which stays in .bss with its stack. One word, written by
+ * the application's task and read by the SDK's. */
+static uint32_t ping_interval_s = CONFIG_VITTIL_PING_INTERVAL_S;
+
+uint32_t vittil_ping_interval_s(void)
+{
+    return ping_interval_s;
+}
+
+esp_err_t vittil_set_ping_interval(uint32_t seconds)
+{
+#if CONFIG_VITTIL_PING
+    if (seconds < 60 || seconds > 86400) {
+        ESP_LOGE(TAG, "vittil_set_ping_interval: %" PRIu32 " s is not 60 to 86400, not set", seconds);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (seconds == ping_interval_s) {
+        return ESP_OK;
+    }
+    ping_interval_s = seconds;
+    if (vittil_sdk.task) {
+        ESP_LOGI(TAG, "ping every %" PRIu32 " s from here", seconds);
+        xTaskNotifyGive(vittil_sdk.task); /* out of its wait, to count the new interval from the last ping */
+    }
+    return ESP_OK;
+#else
+    (void)seconds;
+    ESP_LOGW(TAG, "vittil_set_ping_interval: CONFIG_VITTIL_PING is off, no ping is sent");
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
 
 /* The application's transport, checked here (the struct, the start) and
  * kept by the transport. */
@@ -58,15 +96,37 @@ esp_err_t vittil_set_transport(const vittil_transport_t *t)
 #endif
 }
 
+/* The task's wait between two pings: one interval from now, read again at
+ * every wake, so an interval changed during the wait counts from the last
+ * ping (a shorter one already over: the ping at once). A wake is a changed
+ * interval or a JavaScript record handed over, which is sent here and never
+ * moves the ping. Without the ping the task only waits for a wake. */
+static void wait_for_next(void)
+{
+#if CONFIG_VITTIL_PING
+    const TickType_t from = xTaskGetTickCount();
+#endif
+    for (;;) {
+#if CONFIG_VITTIL_PING
+        /* seconds to ticks directly: pdMS_TO_TICKS overflows past 42,949 s */
+        const TickType_t interval = (TickType_t)ping_interval_s * configTICK_RATE_HZ;
+        const TickType_t waited = xTaskGetTickCount() - from;
+        if (waited >= interval) {
+            return;
+        }
+        ulTaskNotifyTake(pdTRUE, interval - waited);
+#else
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#endif
+#if CONFIG_VITTIL_JS_CRASH
+        vittil_js_round(); /* nothing in the slot: returns at once */
+#endif
+    }
+}
+
 static void vittil_task(void *arg)
 {
     (void)arg;
-#if CONFIG_VITTIL_PING
-    /* seconds to ticks directly: pdMS_TO_TICKS overflows past 42,949 s */
-    const TickType_t interval = (TickType_t)CONFIG_VITTIL_PING_INTERVAL_S * configTICK_RATE_HZ;
-#else
-    const TickType_t interval = portMAX_DELAY; /* no ping: after the boot's report the task only waits */
-#endif
     /* the boot's one report (the staged dump, or the no-dump event, or
      * nothing) before the first ping */
     vittil_record_clock_note(); /* the wall clock beside the timer, for the record's epoch */
@@ -75,34 +135,31 @@ static void vittil_task(void *arg)
     vittil_js_round(); /* a JavaScript record handed over by now, after the boot's own report */
 #endif
     ESP_LOGD(TAG, "task stack high-water %u bytes free of %u after the upload round",
-             (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)sizeof(vittil_sdk.stack));
+             (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)VITTIL_TASK_STACK);
     for (;;) {
 #if CONFIG_VITTIL_PING
         vittil_record_clock_note(); /* again each round: SNTP may have set the clock since */
         vittil_ping_round();
         ESP_LOGD(TAG, "task stack high-water %u bytes free of %u", (unsigned)uxTaskGetStackHighWaterMark(NULL),
-                 (unsigned)sizeof(vittil_sdk.stack));
+                 (unsigned)VITTIL_TASK_STACK);
 #endif
-#if CONFIG_VITTIL_JS_CRASH
-        vittil_js_wait(interval); /* the same wait, sending a JavaScript record handed over during it */
-#else
-        vTaskDelay(interval);
-#endif
+        wait_for_next();
     }
 }
 
 #define VITTIL_KEY_LEN 47
-/* A Vittil project key: "ecr_" and 43 characters of [A-Za-z0-9_-]. One
- * warning naming the length when it is not; the key itself is never logged. */
+/* A Vittil project key: "vtl_" (or "ecr_", a key made before 2027) and 43
+ * characters of [A-Za-z0-9_-]. One warning naming the length when it is
+ * not; the key itself is never logged. */
 static bool key_ok(const char *k, size_t n, const char *from)
 {
-    bool ok = n == VITTIL_KEY_LEN && strncmp(k, "ecr_", 4) == 0;
+    bool ok = n == VITTIL_KEY_LEN && (strncmp(k, "vtl_", 4) == 0 || strncmp(k, "ecr_", 4) == 0);
     for (size_t i = 4; ok && i < n; i++) {
         char c = k[i];
         ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
     }
     if (!ok) {
-        ESP_LOGW(TAG, "%s is not a Vittil project key (\"ecr_\" and 43 characters; %u given)", from, (unsigned)n);
+        ESP_LOGW(TAG, "%s is not a Vittil project key (\"vtl_\" or \"ecr_\" and 43 characters; %u given)", from, (unsigned)n);
     }
     return ok;
 }
@@ -115,7 +172,9 @@ static void project_key(void)
     /* a string literal: its length is its size, known at compile time */
     static const char k[] = CONFIG_VITTIL_PROJECT_KEY;
     const size_t n = sizeof(k) - 1;
-    if (vittil_transport_has_key() || n == 0) {
+    /* "$(": the environment variable's name that Kconfig has as the default,
+     * left as it is by a config tool that does not read it (ESP-IDF 4.0) */
+    if (vittil_transport_has_key() || n == 0 || (k[0] == '$' && k[1] == '(')) {
         return;
     }
     if (!key_ok(k, n, "CONFIG_VITTIL_PROJECT_KEY")) {
@@ -184,7 +243,7 @@ static void start_line(void)
 #endif
     char ping[32] = "no ping";
 #if CONFIG_VITTIL_PING
-    snprintf(ping, sizeof(ping), "ping every %d s", CONFIG_VITTIL_PING_INTERVAL_S);
+    snprintf(ping, sizeof(ping), "ping every %" PRIu32 " s", ping_interval_s);
 #endif
     if (p) {
         ESP_LOGI(TAG, "start: device %s, fw %s, build %s; server %s%s, %s; a crash sends its coredump "
@@ -231,12 +290,22 @@ esp_err_t vittil_start(void)
 #endif
     project_key();
     start_line();
+#if configSUPPORT_STATIC_ALLOCATION
     TaskHandle_t t = xTaskCreateStatic(vittil_task, "vittil", sizeof(vittil_sdk.stack), NULL, VITTIL_TASK_PRIORITY,
                                        vittil_sdk.stack, &vittil_sdk.tcb);
+#else
+    /* no static tasks in this build's FreeRTOS (ESP-IDF 3.3's default): the
+     * same stack from the heap, taken here once and never freed */
+    TaskHandle_t t = NULL;
+    if (xTaskCreate(vittil_task, "vittil", VITTIL_TASK_STACK, NULL, VITTIL_TASK_PRIORITY, &t) != pdPASS) {
+        t = NULL;
+    }
+#endif
     if (!t) {
         ESP_LOGE(TAG, "not started (task not created): no crash reports from this boot");
         return ESP_FAIL;
     }
+    vittil_sdk.task = t;
     vittil_sdk.started = true;
     return ESP_OK;
 }

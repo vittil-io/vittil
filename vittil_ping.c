@@ -13,13 +13,11 @@
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_err.h"
-#include "esp_mac.h"
-#include "esp_app_desc.h"
-#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "vittil.h"
+#include "vittil_idf.h"
 #include "vittil_priv.h"
 
 static const char *TAG = "vittil";
@@ -56,7 +54,13 @@ esp_err_t vittil_identity_init(void)
         ESP_LOGE(TAG, "no app descriptor");
         return ESP_FAIL;
     }
-    strlcpy(vittil_ping.build_id, esp_app_get_elf_sha256_str(), sizeof(vittil_ping.build_id));
+    /* the ELF's SHA-256 at the length the descriptor's own string has */
+    _Static_assert(CONFIG_APP_RETRIEVE_LEN_ELF_SHA < sizeof(vittil_ping.build_id), "the build id holds the ELF SHA");
+    if (esp_app_get_elf_sha256(vittil_ping.build_id, CONFIG_APP_RETRIEVE_LEN_ELF_SHA + 1) <= 0) {
+        ESP_LOGE(TAG, "no build id: the app's ELF SHA-256 was not read");
+        vittil_ping.build_id[0] = 0;
+        return ESP_FAIL;
+    }
     if (vittil_ping.fw_version[0]) {
         return ESP_OK; /* set by vittil_set_version */
     }
@@ -236,7 +240,7 @@ void vittil_ping_round(void)
     int st = -1;
     esp_err_t err = vittil_round(ping_once, "ping", &st);
     if (err == ESP_OK && !vittil_ping.delivering) {
-        ESP_LOGI(TAG, "ping delivered (HTTP %d), every %d s from here", st, CONFIG_VITTIL_PING_INTERVAL_S);
+        ESP_LOGI(TAG, "ping delivered (HTTP %d), every %" PRIu32 " s from here", st, vittil_ping_interval_s());
     } else if (err == ESP_OK) {
         ESP_LOGD(TAG, "ping delivered (HTTP %d)", st);
     }
