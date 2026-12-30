@@ -56,7 +56,7 @@ CONF_PROJECT_KEY = "project_key"
 CONF_COREDUMP_SIZE = "coredump_size"
 
 VITTIL_REPO = "https://github.com/vittil-io/vittil"
-VITTIL_REF = "v0.2.0"
+VITTIL_REF = "v0.3.0"
 # the coredump partition: 64 KB (ESP-IDF's default size for it); the SDK's writer fits the
 # dump to it, the crashed task's stack and registers never cut
 DEFAULT_COREDUMP_SIZE = 64 * 1024

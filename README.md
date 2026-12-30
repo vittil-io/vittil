@@ -16,7 +16,7 @@ line, the task, the registers, the variables and the last log lines.
 1. Add the SDK to your project:
 
    ```
-   idf.py add-dependency "vittil-io/vittil^0.2.0"
+   idf.py add-dependency "vittil-io/vittil^0.3.0"
    ```
 
 2. Sign up at [app.vittil.io](https://app.vittil.io) and copy your project

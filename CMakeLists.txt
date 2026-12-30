@@ -50,7 +50,7 @@ endif()
 # The requirements stay: a build reads them before it has the settings.
 set(vittil_srcs "vittil.c" "vittil_ping.c" "vittil_transport.c"
                 "vittil_upload.c" "vittil_qemu_eth.c"
-                "vittil_record.c" "vittil_writer.c" "vittil_port.c" "vittil_summary.c"
+                "vittil_record.c" "vittil_writer.c" "vittil_port.c" "vittil_summary.c" "vittil_nvs.c"
                 ${vittil_js})
 if(NOT CONFIG_VITTIL_ENABLE)
     set(vittil_srcs)
@@ -84,6 +84,11 @@ if(vittil_dump)
         target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_core_dump_to_flash")
     else()
         target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_core_dump_write")
+    endif()
+    if(CONFIG_VITTIL_COREDUMP_NVS)
+        # a table with no coredump partition is answered with the NVS partition (vittil_nvs.c)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_partition_find_first"
+                              "-u __wrap_esp_partition_find_first")
     endif()
 else()
     message(WARNING "vittil: CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH is off, so a crash writes no coredump "

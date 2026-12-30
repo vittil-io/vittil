@@ -48,6 +48,10 @@ endif
 endif
 ifneq ($(VITTIL_DUMP),)
 COMPONENT_ADD_LDFLAGS += -Wl,--wrap=esp_core_dump_to_flash -Wl,--wrap=esp_core_dump_init
+# a table with no coredump partition is answered with the NVS partition (vittil_nvs.c)
+ifdef CONFIG_VITTIL_COREDUMP_NVS
+COMPONENT_ADD_LDFLAGS += -Wl,--wrap=esp_partition_find_first -u __wrap_esp_partition_find_first
+endif
 endif
 # the writer: espcoredump's private headers, and its ELF writer or, where it
 # has none, its one writer

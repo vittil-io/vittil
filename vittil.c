@@ -221,9 +221,11 @@ static void start_line(void)
     const esp_partition_t *p =
         esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
     const char *why = "no coredump partition";
+    unsigned size = (unsigned)vittil_record_slot_size(); /* the NVS partition's when the table has no coredump partition */
 #else
     const esp_partition_t *p = NULL;
     const char *why = "coredump to flash off";
+    unsigned size = 0;
 #endif
 #if CONFIG_VITTIL_WRITER
     const char *fit = ", fitted to it";
@@ -247,9 +249,9 @@ static void start_line(void)
 #endif
     if (p) {
         ESP_LOGI(TAG, "start: device %s, fw %s, build %s; server %s%s, %s; a crash sends its coredump "
-                 "(partition %u bytes%s); %s",
+                 "(%spartition %u bytes%s); %s",
                  vittil_device_id(), vittil_fw_version(), vittil_build_id(), CONFIG_VITTIL_SERVER_URL, via, key,
-                 (unsigned)p->size, fit, ping);
+                 vittil_nvs_borrowed() ? "NVS " : "", size, fit, ping);
     } else {
         ESP_LOGI(TAG, "start: device %s, fw %s, build %s; server %s%s, %s; a crash sends %s (%s); %s",
                  vittil_device_id(), vittil_fw_version(), vittil_build_id(), CONFIG_VITTIL_SERVER_URL, via, key,

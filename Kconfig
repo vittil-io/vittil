@@ -40,7 +40,7 @@ menu "Vittil"
         bool
         default y
         select ESP_COREDUMP_USE_STACK_SIZE if ESP_COREDUMP_ENABLE_TO_FLASH
-        select ESP_COREDUMP_FLASH_NO_OVERWRITE if ESP_COREDUMP_ENABLE_TO_FLASH
+        select ESP_COREDUMP_FLASH_NO_OVERWRITE if ESP_COREDUMP_ENABLE_TO_FLASH && !VITTIL_COREDUMP_NVS
         select ESP_COREDUMP_CAPTURE_DRAM if VITTIL_WRITER
 
     # The server's chain ends in a root that is cross-signed by an older one.
@@ -151,6 +151,25 @@ menu "Vittil"
             the server reads, so the Issue page says so. A dump that fits is
             written whole. At boot vittil_start's line says when the partition
             is missing, and one warning when it is too small for the floor.
+
+    config VITTIL_COREDUMP_NVS
+        bool "Coredump in the NVS partition when there is no coredump partition (NVS is erased by a crash)"
+        default n
+        depends on ESP_COREDUMP_ENABLE_TO_FLASH || ESP32_ENABLE_COREDUMP_TO_FLASH
+        help
+            An OTA update never changes the partition table, so a device
+            shipped without a coredump partition sends a crash summary and
+            no dump. With this on, such a device writes the dump into the
+            partition named "nvs", fitted to its size (16 KiB holds the
+            crashed task's stack and the log lines; at most 64 KiB is used).
+            On the next boot the SDK copies the dump to the heap and erases
+            the partition before the application starts NVS, then sends the
+            copy and frees it. The application's code does not change.
+            The cost: a crash erases everything NVS held (Wi-Fi's stored
+            calibration and credentials, the application's own keys), as on
+            a new device. Only for a firmware that can start from an empty
+            NVS. A table that has a coredump partition uses it and NVS is
+            never touched.
 
     config VITTIL_SUMMARY
         bool "Crash summaries when there is no coredump (devices already in the field)"

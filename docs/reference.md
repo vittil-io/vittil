@@ -30,13 +30,14 @@ arrives.
 
 What a crash sends depends on the device's setup:
 
-- A coredump, with a coredump partition: every task's backtrace, stacks and
+- A coredump, with a coredump partition (or in the NVS partition, with
+  `CONFIG_VITTIL_COREDUMP_NVS`): every task's backtrace, stacks and
   local variables, the global and static variables, the last log lines (not
   the heap). When the partition is too small, the variables are cut first
   (.bss, then .data, from their ends), then the other tasks' stacks; the
   crashed task and the log lines are never cut, and the Issue names what was
   left out.
-- A crash summary, without one: the cause and fault address, the abort or
+- A crash summary, when no coredump is kept: the cause and fault address, the abort or
   assert line, the crashed task's registers and backtrace, the last log
   lines (about six), the firmware version and build. It is kept in memory a
   reboot does not clear and checked by a CRC32 at the next boot.
@@ -65,6 +66,7 @@ Under Advanced, each with its help in menuconfig:
     CONFIG_VITTIL_PING_INTERVAL_S    1800   seconds between pings; vittil_set_ping_interval() changes it at run time
     CONFIG_VITTIL_LOG_RING_BYTES     2048   log kept for the coredump, about 25 lines
     CONFIG_VITTIL_WRITER             y      fit the dump to the partition, with the variables
+    CONFIG_VITTIL_COREDUMP_NVS       n      no coredump partition: keep the dump in the NVS partition
     CONFIG_VITTIL_SUMMARY            y      a crash summary when there is no coredump
     CONFIG_VITTIL_SUMMARY_LOG_BYTES  512    log kept in a crash summary, about six lines
     CONFIG_VITTIL_TRANSPORT_APP      n      send through the application's own transport

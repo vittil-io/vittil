@@ -268,8 +268,12 @@ esp_err_t vittil_upload_init(void)
     vittil_json_safe(vittil_upload.idf_ver, sizeof(vittil_upload.idf_ver), d->idf_ver, sizeof(d->idf_ver));
     vittil_upload.reset = esp_reset_reason();
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
-    vittil_upload.have_dump = (esp_core_dump_image_check() == ESP_OK);
-    if (!vittil_upload.have_dump) {
+    if (vittil_nvs_borrowed()) {
+        /* the dump's place is the NVS partition: a stored dump was taken out
+         * at startup (vittil_nvs.c) and the partition is NVS's again, never
+         * erased from here */
+        vittil_upload.have_dump = vittil_nvs_dump(NULL) > 0;
+    } else if (!(vittil_upload.have_dump = (esp_core_dump_image_check() == ESP_OK))) {
         /* the stock writer only writes into a blank partition (the no-overwrite
          * option): anything else in it that is not a whole dump (another
          * firmware's data, a write cut by a power loss) would keep every later
@@ -303,9 +307,11 @@ esp_err_t vittil_upload_init(void)
              vittil_upload.nodump ? nodump_name(vittil_upload.nodump) : "");
     /* the summary area is checked on every boot (a power-on's random
      * contents zeroed); a staged dump holds everything a summary would, so
-     * the summary is dropped beside it */
+     * the summary is dropped beside it. Not beside a dump taken out of the
+     * NVS partition: that one is in memory and a reboot loses it, so the
+     * summary stays until the dump is delivered */
     vittil_upload.have_summary = vittil_summary_boot();
-    if (vittil_upload.have_summary && vittil_upload.have_dump) {
+    if (vittil_upload.have_summary && vittil_upload.have_dump && !vittil_nvs_borrowed()) {
         ESP_LOGD(TAG, "crash summary dropped: the staged dump holds it");
         vittil_summary_clear();
         vittil_upload.have_summary = false;
@@ -323,6 +329,16 @@ esp_err_t vittil_upload_init(void)
  * the dump cannot be read and a retry would not change that. */
 static esp_err_t dump_locate(b64_src_t *src, uint32_t *crc)
 {
+    if (vittil_nvs_borrowed()) {
+        /* the copy taken out of the NVS partition at startup */
+        src->size = vittil_nvs_dump(&src->mem);
+        if (!src->mem || src->size < 4) {
+            ESP_LOGE(TAG, "no coredump in memory");
+            return ESP_ERR_NOT_FOUND;
+        }
+        memcpy(crc, src->mem + src->size - 4, sizeof(*crc));
+        return ESP_OK;
+    }
     size_t addr = 0, len = 0;
     esp_err_t err = esp_core_dump_image_get(&addr, &len);
     if (err != ESP_OK) {
@@ -496,6 +512,24 @@ static esp_err_t summary_once(int *status)
 }
 #endif /* CONFIG_VITTIL_SUMMARY */
 
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+/* The sent or refused dump removed, so the next crash has the slot: erased
+ * from the coredump partition, or freed when it was taken out of the NVS
+ * partition at startup. */
+static esp_err_t dump_erase(void)
+{
+    if (vittil_nvs_borrowed()) {
+        vittil_nvs_drop();
+        return ESP_OK;
+    }
+    esp_err_t e = esp_core_dump_image_erase();
+    if (e == ESP_OK) {
+        vittil_record_slot_erased();
+    }
+    return e;
+}
+#endif
+
 /* The decision and the erase. A staged dump: the round, then its fate
  * by the answer. ESP_OK (a 2xx): erased, the server has it. 400 or 413:
  * the same bytes would draw the same answer at every boot and the one
@@ -513,12 +547,16 @@ void vittil_upload_round(void)
         esp_err_t err = vittil_round(upload_once, "upload", &status);
         vittil_upload.have_dump = false;
         if (err == ESP_OK) {
-            esp_err_t e = esp_core_dump_image_erase();
-            if (e == ESP_OK) {
-                vittil_record_slot_erased();
+            esp_err_t e = dump_erase();
+#if CONFIG_VITTIL_SUMMARY
+            if (vittil_upload.have_summary) {
+                /* kept beside a dump out of the NVS partition: the server has the dump now */
+                vittil_summary_clear();
+                vittil_upload.have_summary = false;
             }
+#endif
             if (e == ESP_OK) {
-                ESP_LOGI(TAG, "coredump uploaded, erased from flash");
+                ESP_LOGI(TAG, "coredump uploaded, erased from %s", vittil_nvs_borrowed() ? "memory" : "flash");
             } else {
                 /* sent again next boot under the same event id, one crash on the server */
                 ESP_LOGW(TAG, "coredump uploaded, erase failed (%s): sent again next boot", esp_err_to_name(e));
@@ -526,13 +564,15 @@ void vittil_upload_round(void)
             return;
         }
         if (refused(status)) {
-            esp_err_t e = esp_core_dump_image_erase();
-            if (e == ESP_OK) {
-                vittil_record_slot_erased();
-            }
+            esp_err_t e = dump_erase();
             ESP_LOGE(TAG, "coredump refused (HTTP %d), erased so the next crash has the slot (%s)", status,
                      esp_err_to_name(e));
             /* falls through to the no-dump event: the crash is still reported */
+        } else if (vittil_nvs_borrowed()) {
+            vittil_nvs_drop();
+            ESP_LOGW(TAG, "coredump not delivered (%s, status %d), dropped; its summary is kept for the next boot",
+                     esp_err_to_name(err), status);
+            return;
         } else {
             ESP_LOGW(TAG, "coredump not delivered (%s, status %d), kept in flash for the next boot",
                      esp_err_to_name(err), status);

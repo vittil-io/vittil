@@ -301,11 +301,20 @@ extern void __real_esp_core_dump_init(void);
 void __wrap_esp_core_dump_init(void)
 {
     __real_esp_core_dump_init();
+    /* a table with no coredump partition and CONFIG_VITTIL_COREDUMP_NVS: the
+     * dump's place is the NVS partition (vittil_nvs.c). A dump stored there
+     * is taken out now, before NVS starts; the slot is then always free to
+     * write, and no larger than the copy the next boot can take */
+    bool nvs = vittil_nvs_boot();
     const esp_partition_t *p =
         esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
     uint32_t first = 0;
     vittil_slot.size = p ? p->size : 0;
-    vittil_slot.blank = p && esp_partition_read(p, 0, &first, sizeof(first)) == ESP_OK && first == UINT32_MAX;
+    if (nvs && vittil_slot.size > VITTIL_NVS_DUMP_MAX) {
+        vittil_slot.size = VITTIL_NVS_DUMP_MAX;
+    }
+    vittil_slot.blank =
+        nvs || (p && esp_partition_read(p, 0, &first, sizeof(first)) == ESP_OK && first == UINT32_MAX);
 }
 
 uint32_t vittil_record_slot_size(void)

@@ -179,10 +179,20 @@ coredump, data, coredump,, 64K
 Any partition of type data and subtype coredump works, whatever its name. A
 smaller one works too: Vittil fits the dump to it.
 
-Without one, crashes arrive as crash summaries. Devices already in the
-field keep the partition table they shipped with (an OTA update does not
-change it), so they send summaries. The start line at boot says which one a
-device sends.
+A device already in the field cannot get a new partition: an OTA update does
+not change the partition table. To get a coredump from such a device, set
+`CONFIG_VITTIL_COREDUMP_NVS=y` together with
+`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y`. The dump is then written into the
+partition named `nvs` and fitted to it (at most 64 KB is used). On the next
+boot Vittil copies it to the heap and erases the partition before your
+application starts NVS, then sends the copy and frees it. Your code does not
+change. The cost is that a crash erases everything NVS held, as on a new
+device, so use it only when your firmware can start from an empty NVS. A
+table that has a coredump partition always uses that partition. The NVS
+setting then does nothing, and NVS is never touched.
+
+With no coredump partition and the NVS setting off, crashes arrive as crash
+summaries. The start line at boot says which one a device sends.
 
 ## Older ESP-IDF releases
 

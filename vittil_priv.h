@@ -223,6 +223,37 @@ uint32_t vittil_record_slot_size(void);
 void vittil_record_slot_erased(void);
 #endif
 
+/* The coredump in the NVS partition (vittil_nvs.c), for a table with no
+ * coredump partition. vittil_nvs_boot: at startup, before NVS; a stored dump
+ * is copied to the heap and the partition erased; true when the dump's place
+ * is the NVS partition, which vittil_nvs_borrowed repeats after it.
+ * vittil_nvs_dump: the copy and its length, 0 when there is none.
+ * vittil_nvs_drop: frees it. The last two are the SDK's task's alone. */
+#define VITTIL_NVS_DUMP_MAX (64 * 1024)
+#if CONFIG_VITTIL_COREDUMP_NVS
+bool vittil_nvs_boot(void);
+bool vittil_nvs_borrowed(void);
+size_t vittil_nvs_dump(const uint8_t **dump);
+void vittil_nvs_drop(void);
+#else
+static inline bool vittil_nvs_boot(void)
+{
+    return false;
+}
+static inline bool vittil_nvs_borrowed(void)
+{
+    return false;
+}
+static inline size_t vittil_nvs_dump(const uint8_t **dump)
+{
+    (void)dump;
+    return 0;
+}
+static inline void vittil_nvs_drop(void)
+{
+}
+#endif
+
 #if CONFIG_VITTIL_QEMU_ETH
 /* The emulator transport (vittil_qemu_eth.c): QEMU's OpenCores Ethernet with
  * DHCP; returns once the guest has an address or after 30 s. */
