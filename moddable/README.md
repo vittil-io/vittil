@@ -89,9 +89,9 @@ them between pings.
 
 ## Coredump
 
-By default a native crash arrives as a crash summary and the partition table
-stays as it is. An app that wants the full coredump (every task's stack, the
-variables) brings three things:
+By default the device sends the crash details of a native crash and the
+partition table stays as it is. An app that wants the full coredump (every
+task's stack, the variables) brings three things:
 
     a partition table with a coredump partition
       "build": { "PARTITIONS_FILE": "./partitions.csv" }
@@ -119,7 +119,7 @@ tests/coredump has a whole `sendStream` on Moddable's HTTP client (it also
 closes the connection when `read` throws), with the partition table and the
 manifest. `sendStream` returns what `send` returns.
 
-Bodies up to 16 KB (the crash summary, the JavaScript record, the ping)
+Bodies up to 16 KB (the crash details, the JavaScript record, the ping)
 still go through `send`. Without `sendStream` a dump is sent through `send`
 only when its whole body fits in memory; otherwise it stays in flash.
 

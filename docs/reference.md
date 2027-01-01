@@ -16,7 +16,7 @@ starts one task. The task:
 
 - reports the last crash, once per boot: a coredump staged in flash is
   uploaded and erased when the server has it (kept for the next boot
-  otherwise); a crash summary is sent when there is no coredump; a crash
+  otherwise); the crash details are sent when there is no coredump; a crash
   reset that left neither is reported with its reset reason;
 - then pings the server every 30 minutes, so the device shows Live, and
   Offline after a day of silence. Each ping carries the system heap as it
@@ -37,11 +37,11 @@ What a crash sends depends on the device's setup:
   (.bss, then .data, from their ends), then the other tasks' stacks; the
   crashed task and the log lines are never cut, and the Issue names what was
   left out.
-- A crash summary, when no coredump is kept: the cause and fault address, the abort or
-  assert line, the crashed task's registers and backtrace, the last log
-  lines (about six), the firmware version and build. It is kept in memory a
+- The crash details, when no coredump is kept: the cause and fault address,
+  the abort or assert line, the crashed task's registers and backtrace, the
+  last log lines (about six), the firmware version and build. They are kept in memory a
   reboot does not clear and checked by a CRC32 at the next boot.
-- The reset reason alone, when the crash summary is turned off too.
+- The reset reason alone, when the crash details are turned off too.
 
 Every request is HTTPS to app.vittil.io with your project key. The key can
 only send crashes, pings and ELFs into its own project, and it is never
@@ -67,8 +67,8 @@ Under Advanced, each with its help in menuconfig:
     CONFIG_VITTIL_LOG_RING_BYTES     2048   log kept for the coredump, about 25 lines
     CONFIG_VITTIL_WRITER             y      fit the dump to the partition, with the variables
     CONFIG_VITTIL_COREDUMP_NVS       n      no coredump partition: keep the dump in the NVS partition
-    CONFIG_VITTIL_SUMMARY            y      a crash summary when there is no coredump
-    CONFIG_VITTIL_SUMMARY_LOG_BYTES  512    log kept in a crash summary, about six lines
+    CONFIG_VITTIL_SUMMARY            y      the crash details when there is no coredump
+    CONFIG_VITTIL_SUMMARY_LOG_BYTES  512    log kept with the crash details, about six lines
     CONFIG_VITTIL_TRANSPORT_APP      n      send through the application's own transport
     CONFIG_VITTIL_JS_CRASH           n      send a JavaScript runtime's crash record
 
@@ -188,10 +188,10 @@ columns; any other shape is shown as it came.
 ### A runtime that sends the reports itself
 
 A runtime with its own networking (a JavaScript engine, say) can send the
-crash summary itself instead of calling `vittil_start()`. The summary is
+crash details itself instead of calling `vittil_start()`. The details are
 kept by the panic hook whether or not the SDK was started; at the next boot
-the runtime takes it, posts it to `/api/crashes` as `summary_b64` with the
-crashed build's id as `build_id`, and clears it once the server answers:
+the runtime takes them, posts them to `/api/crashes` as `summary_b64` with the
+crashed build's id as `build_id`, and clears them once the server answers:
 
 ```c
 vittil_crash_summary_t summary;
@@ -204,7 +204,7 @@ if (vittil_crash_summary(&summary)) {
 ```
 
 `vittil_log_line()` works without `vittil_start()` too, so the runtime's own
-log lines ride in the summary.
+log lines ride with the crash details.
 
 ### A JavaScript runtime's crash record
 
@@ -236,7 +236,7 @@ Measured on the quickstart example, ESP-IDF 5.5.5, esp32:
 - RAM: 9.0 KB of .bss, most of it the task's 6 KB stack, and 2.3 KB of .data
   for the log ring. Reserved at boot.
 - IRAM: 1,022 bytes, the code that runs inside the panic handler.
-- RTC memory: 1,088 bytes for the crash summary.
+- RTC memory: 1,088 bytes for the crash details.
 - Heap: the HTTP client and TLS while a request is open, and 7.2 KB more
   during an upload; all of it freed when the request ends.
 - Network: one ping every 30 minutes; one upload per crash.

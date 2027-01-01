@@ -191,8 +191,8 @@ device, so use it only when your firmware can start from an empty NVS. A
 table that has a coredump partition always uses that partition. The NVS
 setting then does nothing, and NVS is never touched.
 
-With no coredump partition and the NVS setting off, crashes arrive as crash
-summaries. The start line at boot says which one a device sends.
+With no coredump partition and the NVS setting off, the device sends
+the crash details. The start line at boot says which one a device sends.
 
 ## Older ESP-IDF releases
 
@@ -208,7 +208,7 @@ git clone https://github.com/vittil-io/vittil.git components/vittil
 
 - Before 4.3: the coredump option has an older name,
   `CONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=y`.
-- 4.1 and 4.2: crashes arrive as crash summaries. The full coredump is not
+- 4.1 and 4.2: the device sends the crash details. The full coredump is not
   supported there, and a build with it on stops with one line.
 - 4.3 to 5.0: the coredump runs close to the limit of ESP-IDF's default
   coredump stack. If your build adds to the panic path, raise
@@ -234,7 +234,7 @@ boot, one line per report and the first ping, then nothing.
       a wrong or rotated key
 
     W coredump partition N bytes, a dump needs at least M ...
-      the partition is too small for any dump; crashes arrive as summaries
+      the partition is too small for any dump; the device sends the crash details
 
     W ... waiting: no network for 60 s
       the SDK waits for your application's network
